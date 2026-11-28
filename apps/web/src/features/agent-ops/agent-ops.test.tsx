@@ -64,6 +64,7 @@ const finding: AgentFindingView = {
   decidedAt: null,
   createdAt: '2026-11-28T12:05:00Z',
   recurrenceCount: 2,
+  proposal: null,
 };
 
 const detail: AgentRequestDetail = {
@@ -81,6 +82,7 @@ const detail: AgentRequestDetail = {
   errorCode: null,
   cancelRequested: false,
   parentFinding: null,
+  purpose: 'ANALYSIS',
   queuedAt: '2026-11-28T12:00:00Z',
   startedAt: '2026-11-28T12:00:01Z',
   finishedAt: '2026-11-28T12:06:01Z',
@@ -145,6 +147,44 @@ const detail: AgentRequestDetail = {
     ],
     notSeenAgain: [],
   },
+  proposal: null,
+};
+
+const proposalDetail: AgentRequestDetail = {
+  ...detail,
+  id: 'r3',
+  purpose: 'PROPOSAL',
+  parentFinding: { id: 'f1', requestId: 'r1', ref: 'F1', title: finding.title },
+  report: null,
+  findings: [],
+  comparison: null,
+  proposal: {
+    id: 'p1',
+    requestId: 'r3',
+    findingId: 'f1',
+    finding: { ref: 'F1', title: finding.title, requestId: 'r1', decision: 'APPROVED' },
+    summary: 'Trocar a regex do modelo por busca literal.',
+    plan: {
+      files: [
+        {
+          path: 'apps/api/src/common/ai/repository-sandbox.ts',
+          change: 'Só searchText.',
+          isNew: false,
+        },
+      ],
+      steps: ['Remover search.', 'Adicionar teste.'],
+      tests: ['Padrão patológico retorna rápido.'],
+      risks: ['Nenhum consumidor externo.'],
+      rollback: 'Reverter o commit.',
+      outOfScope: [],
+      effort: 'S',
+    },
+    status: 'PROPOSED',
+    decisionNote: null,
+    decidedBy: null,
+    decidedAt: null,
+    createdAt: '2026-11-28T13:00:00Z',
+  },
 };
 
 type Call = { method: string; url: string; body: unknown };
@@ -191,6 +231,13 @@ function open(path: string, opts: { available?: boolean; role?: 'ADMIN' | 'ANALY
           parentFinding: { id: 'f1', requestId: 'r1', ref: 'F1', title: finding.title },
         });
       if (url.endsWith('/agent-ops/requests/r1')) return jsonResponse(detail);
+      if (url.endsWith('/agent-ops/findings/f1/propose') && method === 'POST')
+        return jsonResponse({ ...detail, id: 'r3', status: 'QUEUED', purpose: 'PROPOSAL' }, 202);
+      if (url.endsWith('/agent-ops/requests/r3')) return jsonResponse(proposalDetail);
+      if (url.endsWith('/agent-ops/proposals/p1') && method === 'PATCH')
+        return jsonResponse({ ...proposalDetail.proposal, status: 'AUTHORIZED' });
+      if (url.includes('/agent-ops/findings') && url.includes('APPROVED'))
+        return jsonResponse([{ ...finding, decision: 'APPROVED' }]);
       if (url.endsWith('/agent-ops/findings/f1/investigate') && method === 'POST')
         return jsonResponse(
           {
@@ -343,5 +390,43 @@ describe('Agentic Operations — follow-ups and comparison (Phase 4)', () => {
     });
     const card = await screen.findByTestId('finding-F1');
     expect(within(card).queryByRole('button', { name: /Investigar mais/ })).toBeNull();
+  });
+});
+
+describe('Agentic Operations — implementation proposals (Phase 5)', () => {
+  it('offers a proposal only for approved recommendations, after confirming', async () => {
+    const calls = open('/admin/agentic/recomendacoes');
+    // Pending: no proposal button.
+    const pending = await screen.findByTestId('finding-F1');
+    expect(within(pending).queryByRole('button', { name: /Gerar proposta/ })).toBeNull();
+    await userEvent.selectOptions(screen.getByLabelText('Filtrar por decisão'), 'APPROVED');
+    const approved = await screen.findByTestId('finding-F1');
+    await waitFor(() => expect(approved).toHaveTextContent('Aprovada'));
+    await userEvent.click(
+      within(screen.getByTestId('finding-F1')).getByRole('button', { name: /Gerar proposta/ }),
+    );
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('nada é alterado no código');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Confirmar' }));
+    await waitFor(() =>
+      expect(calls.some((c) => c.method === 'POST' && c.url.endsWith('/f1/propose'))).toBe(true),
+    );
+    expect(await screen.findByTestId('proposal')).toBeInTheDocument();
+  });
+
+  it('shows the proposal and authorizes implementation as a separate, explained step', async () => {
+    const calls = open('/admin/agentic/solicitacoes/r3');
+    const card = await screen.findByTestId('proposal');
+    expect(card).toHaveTextContent('Aguardando autorização');
+    expect(card).toHaveTextContent('repository-sandbox.ts');
+    expect(card).toHaveTextContent('Autorizar a implementação não executa nada');
+    expect(screen.getByText('Proposta de implementação para F1')).toBeInTheDocument();
+    await userEvent.click(within(card).getByRole('button', { name: /Autorizar implementação/ }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.method === 'PATCH')).toMatchObject({
+        url: '/api/v1/agent-ops/proposals/p1',
+        body: { status: 'AUTHORIZED' },
+      }),
+    );
   });
 });

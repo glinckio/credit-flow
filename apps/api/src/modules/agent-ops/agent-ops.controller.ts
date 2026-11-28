@@ -13,6 +13,8 @@ import {
   AGENT_FOLLOW_UP_QUESTION_MAX,
   AGENT_OPS_LIMITS,
   AgentFindingSeverity,
+  ImplementationProposalStatus,
+  PROPOSAL_LIMITS,
   Permission,
   RecommendationDecision,
 } from '@creditflow/shared';
@@ -66,6 +68,26 @@ export class InvestigateFindingDto {
     message: `question aceita até ${AGENT_FOLLOW_UP_QUESTION_MAX} caracteres`,
   })
   question?: string;
+}
+
+const PROPOSAL_STATUSES = Object.values(ImplementationProposalStatus);
+
+export class DecideProposalDto {
+  @ApiProperty({
+    enum: PROPOSAL_STATUSES,
+    description:
+      'AUTHORIZED = implementação autorizada (não executa nada; não autoriza merge nem deploy).',
+  })
+  @IsIn(PROPOSAL_STATUSES, { message: 'status deve ser PROPOSED, AUTHORIZED ou DECLINED' })
+  status!: ImplementationProposalStatus;
+
+  @ApiPropertyOptional({ maxLength: PROPOSAL_LIMITS.note })
+  @IsOptional()
+  @IsString()
+  @MaxLength(PROPOSAL_LIMITS.note, {
+    message: `note aceita até ${PROPOSAL_LIMITS.note} caracteres`,
+  })
+  note?: string;
 }
 
 export class ListFindingsQueryDto {
@@ -182,6 +204,42 @@ export class AgentOpsController {
     @Body() dto: InvestigateFindingDto,
   ) {
     return this.service.investigate(actor, id, dto.question);
+  }
+
+  @Post('findings/:id/propose')
+  @HttpCode(202)
+  @RequirePermissions(Permission.AGENT_OPS_REQUEST)
+  @ApiOperation({
+    summary: 'Gerar proposta de implementação para uma recomendação APROVADA (tem custo)',
+    description:
+      'O planejador de implementação lê o código e escreve arquivos, passos, testes, riscos e rollback. Somente texto; nada é alterado.',
+  })
+  @ApiAcceptedResponse({ description: 'Solicitação na fila.' })
+  @ApiConflictResponse({
+    description:
+      '`finding-not-approved`, `proposal-exists`, `agent-request-in-progress` ou `agent-ops-daily-budget`.',
+  })
+  propose(
+    @CurrentUser() actor: AuthUser,
+    @Param('id', new UuidParamPipe('Recomendação')) id: string,
+  ) {
+    return this.service.propose(actor, id);
+  }
+
+  @Patch('proposals/:id')
+  @RequirePermissions(Permission.AGENT_OPS_AUTHORIZE_IMPLEMENTATION)
+  @ApiOperation({
+    summary: 'Autorizar ou recusar a implementação de uma proposta (ou reabrir)',
+    description:
+      'Degrau separado de aprovar a recomendação. Não executa nada (a execução em ambiente isolado é uma fase futura) e nunca autoriza merge ou deploy.',
+  })
+  @ApiConflictResponse({ description: '`finding-not-approved`.' })
+  decideProposal(
+    @CurrentUser() actor: AuthUser,
+    @Param('id', new UuidParamPipe('Proposta')) id: string,
+    @Body() dto: DecideProposalDto,
+  ) {
+    return this.service.decideProposal(actor, id, dto.status, dto.note);
   }
 
   @Patch('findings/:id')

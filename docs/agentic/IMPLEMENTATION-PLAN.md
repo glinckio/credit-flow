@@ -217,11 +217,15 @@ flowchart TB
 - [ ] ⏸️ (D2) Execuções agendadas com orçamento mensal.
 - **Aceite:** ✅ integração (aprofundamento sem planejador, com contexto do achado, 409 com outra ativa; comparação com reaparição, não-reaparição e contagem; trigger append-only); ✅ web (confirmação antes de enviar, pergunta opcional, botão oculto sem permissão, card de comparação, selo de reaparições); ✅ unidade (plano de aprofundamento).
 
-### Fase 5 — Propostas de implementação (sem executar) ⬜
+### Fase 5 — Propostas de implementação (sem executar) ✅
 
-- Um agente gera, para uma recomendação **aprovada**, uma proposta de mudança (arquivos afetados, passos, testes, riscos) como artefato persistido. Sem escrita no repositório.
-- Novo degrau de autorização: "autorizar implementação" (permissão própria, auditada), distinto de aprovar a recomendação.
-- **Aceite:** testes de permissão e de separação dos degraus.
+- [x] Agente **planejador de implementação** (`implementation-planner-v1`): fora do catálogo do orquestrador (nunca escolhido por um pedido em linguagem natural), só leitura de código + `get_previous_findings` + `submit_proposal` (record, texto). Prompt próprio: somente texto, conteúdo é dado, não automatizar crédito/merge/deploy, não desligar controles, não tocar segredos.
+- [x] `POST /agent-ops/findings/:id/propose` (`agent_ops.request`): só para recomendação **APPROVED** (409 `finding-not-approved`) e sem outra proposta aberta ou autorizada (409 `proposal-exists`; recusada pode ser refeita). Solicitação com `purpose = PROPOSAL`, sem chamada de planejamento nem de consolidação.
+- [x] Validação da proposta em código: arquivos existentes (ou novos em pasta existente), sem `..`, sem `.env`/chaves/segredos; ≥ 2 passos, ≥ 1 teste, ≥ 1 risco, rollback, esforço S/M/L; texto que automatize decisão de crédito, merge, deploy ou desligue auditoria/autenticação/CSRF é recusado.
+- [x] Novo degrau **"autorizar implementação"**: `PATCH /agent-ops/proposals/:id` com permissão própria `agent_ops.authorize_implementation` (admin), separada de `agent_ops.review`. Exige a recomendação ainda aprovada. Auditoria `agent_ops.implementation_decided` com `implementationAuthorized`, `executionStarted: false`, `mergeAuthorized: false`, `deployAuthorized: false`. **Não executa nada.**
+- [x] Painel: "Gerar proposta de implementação" (só em aprovadas, com confirmação de custo), selo do status da proposta no card, card da proposta (arquivos, passos, testes, riscos, rollback) com autorizar/recusar/reabrir e aviso de que nada é executado.
+- [x] Migration `agent_ops_proposals` (`purpose` com CHECK de coerência com o achado de origem; `agent_implementation_proposals` com CHECK de decisão).
+- **Aceite:** ✅ permissões (analista 403 ao autorizar; botão oculto sem permissão), ✅ separação dos degraus (proposta só para aprovada; autorização separada e bloqueada se a recomendação deixar de estar aprovada; auditoria sem merge/deploy), ✅ planejador nunca oferecido ao orquestrador, ✅ validação da proposta.
 
 ### Fase 6 — Implementação em ambiente isolado + Pull Request ⏸️
 
@@ -263,6 +267,7 @@ flowchart TB
 | D4  | Plataforma do agente implementador (loop próprio + ferramentas de edição vs. Agent SDK vs. Managed Agents).                                                                                                                                                                   | Arquitetura + usuário       | Fase 6                                         |
 | D5  | **Autorizar uma rodada real paga** de Agentic Operations para medir a qualidade dos especialistas (teto sugerido: US$ 0,50).                                                                                                                                                  | Usuário (custo)             | Medição de qualidade da Fase 1 (não a entrega) |
 | D8  | Teto diário de custo também para a análise de IA do crédito: ao atingir, a análise automática da 1ª revisão não rodaria e o reprocessar seria recusado. Hoje há só teto por execução.                                                                                         | Usuário (produto/custo)     | —                                              |
+| D9  | Segregação: hoje o mesmo admin pode aprovar a recomendação e autorizar a implementação (permissões separadas, ambas do admin). Exigir pessoas diferentes?                                                                                                                     | Usuário (governança)        | Fase 6                                         |
 | D7  | Remover as tabelas `builder_runs`/`builder_insights` (perde o histórico de insights; irreversível sem backup). Hoje ficam como histórico, sem código que as use.                                                                                                              | Usuário                     | —                                              |
 | D6  | Credenciais GitHub com escopo mínimo (só PR em rascunho).                                                                                                                                                                                                                     | Usuário                     | Fase 6                                         |
 | R1  | Qualidade dos achados do Haiku 5.5 em análise ampla pode ser rasa/repetitiva. Mitigação: objetivos focados por especialista, dedup, revisão humana; medir com D5.                                                                                                             | —                           | —                                              |
@@ -382,3 +387,20 @@ Os totais da Fase 2 já descontam os testes removidos com o builder. Novos: help
 | `pnpm build`            | ✅                                     |
 
 **Próxima fase (5):** propostas de implementação **sem executar** — a partir de uma recomendação aprovada, um agente escreve a proposta de mudança (arquivos, passos, testes, riscos) como artefato; novo degrau "autorizar implementação" com permissão própria. Não depende de decisão sua para começar; a autorização em si continua humana.
+
+### 28/11/2026 — Fase 5 (propostas de implementação, sem executar) ✅
+
+**Entregue:** planejador de implementação, `submit_proposal` com validação, `purpose` das solicitações (ANALYSIS/FOLLOW_UP/PROPOSAL), propostas persistidas, degrau "autorizar implementação" com permissão e auditoria próprias, telas.
+
+**Incidente de migração (resolvido):** o índice `agent_requests_parent_finding_id_idx` da Fase 4 foi criado só no SQL; o Prisma via diferença e o `migrate dev` pedia **reset do banco** de forma interativa (por isso travava). Nenhum reset foi feito: dois processos `migrate dev` presos foram encerrados (liberando o lock), o índice foi declarado no schema e a migration foi gerada por `migrate diff` e aplicada com `migrate deploy` (não interativo, nunca reseta). Banco de dev em sincronia e dados preservados.
+
+| Comando                 | Fase 5                                 |
+| ----------------------- | -------------------------------------- |
+| `pnpm typecheck`        | ✅                                     |
+| `pnpm lint`             | ✅                                     |
+| `pnpm format:check`     | ✅                                     |
+| `pnpm test`             | ✅ 533 (shared 289 · api 156 · web 88) |
+| `pnpm test:integration` | ✅ 151 (12 arquivos)                   |
+| `pnpm build`            | ✅                                     |
+
+**Fase 6 continua bloqueada** até as decisões D3 (ambiente isolado), D4 (plataforma do agente implementador), D6 (credenciais GitHub de escopo mínimo) e D9 (segregação), além de autorização explícita sua para começar.

@@ -204,6 +204,11 @@ export function AgenticOpsPage() {
                           {r.prompt}
                         </Link>
                         <span className="text-xs text-muted-foreground">
+                          {r.purpose === 'PROPOSAL'
+                            ? 'Proposta de implementação · '
+                            : r.purpose === 'FOLLOW_UP'
+                              ? 'Aprofundamento · '
+                              : ''}
                           por {r.requestedBy.name}
                         </span>
                       </TD>

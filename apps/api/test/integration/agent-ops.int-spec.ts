@@ -43,7 +43,9 @@ const kind = (p: Params) =>
     ? systemText(p).includes('Você é o orquestrador')
       ? 'plan'
       : 'report'
-    : (/Foco: ([^\s.]+)/.exec(systemText(p))?.[1] ?? 'unknown');
+    : systemText(p).includes('planejador de implementação')
+      ? 'planner'
+      : (/Foco: ([^\s.]+)/.exec(systemText(p))?.[1] ?? 'unknown');
 const turn = (p: Params) => p.messages.filter((m) => m.role === 'assistant').length;
 
 const finding = (over: Record<string, unknown> = {}) => ({
@@ -273,7 +275,7 @@ describe('agentic operations (integration)', () => {
       findingsByDecision: { APPROVED: 1, PENDING: 1 },
       findingsBySeverityPending: { LOW: 1, HIGH: 0 },
     });
-    expect((await admin.http.get('/api/v1/agent-ops/agents').expect(200)).body).toHaveLength(5);
+    expect((await admin.http.get('/api/v1/agent-ops/agents').expect(200)).body).toHaveLength(6);
 
     // The tool trace is append-only in the database.
     await expect(t.prisma.agentToolCall.updateMany({ data: { ok: false } })).rejects.toThrow();
@@ -392,6 +394,141 @@ describe('agentic operations (integration)', () => {
     ).body;
     expect(approved[0]).toMatchObject({ id: f1.id, recurrenceCount: 1 });
     await expect(t.prisma.agentFindingRecurrence.deleteMany()).rejects.toThrow();
+  });
+
+  it('writes an implementation proposal only for approved findings, and authorizes it as a separate step', async () => {
+    const admin = await signedIn(t, Role.ADMIN);
+    const first = (
+      await admin.http.post('/api/v1/agent-ops/requests', { prompt: PROMPT }).expect(202)
+    ).body;
+    await t.app.get(AgentOpsWorker).runOnce();
+    const f1 = (await admin.http.get(`/api/v1/agent-ops/requests/${first.id}`).expect(200)).body
+      .findings[0];
+
+    const notApproved = await admin.http
+      .post(`/api/v1/agent-ops/findings/${f1.id}/propose`)
+      .expect(409);
+    expect(notApproved.body.type).toBe('/problems/finding-not-approved');
+    await admin.http
+      .patch(`/api/v1/agent-ops/findings/${f1.id}`, { decision: 'APPROVED' })
+      .expect(200);
+
+    calls.length = 0;
+    script = (p) =>
+      kind(p) === 'planner'
+        ? [
+            tool('read_file', { path: 'apps/api/src/common/ai/repository-sandbox.ts', endLine: 5 }),
+            tool('submit_proposal', {
+              summary:
+                'Remover a busca por regex que ainda existir e cobrir a busca literal com teste de padrão patológico.',
+              files: [
+                {
+                  path: 'apps/api/src/common/ai/repository-sandbox.ts',
+                  change: 'Garantir que só searchText exista.',
+                  isNew: false,
+                },
+                {
+                  path: 'apps/api/src/common/ai/redos.spec.ts',
+                  change: 'Teste com (a+)+$ em arquivo grande.',
+                  isNew: true,
+                },
+              ],
+              steps: ['Revisar usos de RegExp nas ferramentas.', 'Adicionar o teste de regressão.'],
+              tests: ['redos.spec.ts: busca literal retorna em menos de 100 ms.'],
+              risks: ['Nenhum consumidor externo usa a busca por regex.'],
+              rollback: 'Reverter o commit; não há migração nem dados envolvidos.',
+              effort: 'S',
+            }),
+            done('Proposta registrada.'),
+          ][turn(p)]!
+        : happyScript()(p);
+    const proposalReq = (
+      await admin.http.post(`/api/v1/agent-ops/findings/${f1.id}/propose`).expect(202)
+    ).body;
+    expect(proposalReq).toMatchObject({ purpose: 'PROPOSAL', parentFinding: { id: f1.id } });
+    await t.app.get(AgentOpsWorker).runOnce();
+
+    const d = (await admin.http.get(`/api/v1/agent-ops/requests/${proposalReq.id}`).expect(200))
+      .body;
+    expect(d).toMatchObject({
+      status: 'SUCCEEDED',
+      tasks: [{ agentKey: 'implementation-planner' }],
+      findings: [],
+      report: null,
+      proposal: {
+        status: 'PROPOSED',
+        finding: { ref: 'F1', decision: 'APPROVED' },
+        plan: { effort: 'S', files: [{ isNew: false }, { isNew: true }] },
+      },
+    });
+    // No planner or consolidation call: one task, one proposal.
+    expect(calls.map((c) => kind(c))).toEqual(['planner', 'planner', 'planner']);
+    const task = calls[0]!;
+    expect(task.tools!.map((x) => (x as { name: string }).name)).not.toContain('submit_finding');
+    expect(String(task.messages[0]!.content)).toContain('<achado_origem>');
+
+    const again = await admin.http.post(`/api/v1/agent-ops/findings/${f1.id}/propose`).expect(409);
+    expect(again.body.type).toBe('/problems/proposal-exists');
+
+    const analyst = await signedIn(t, Role.ANALYST);
+    await analyst.http
+      .patch(`/api/v1/agent-ops/proposals/${d.proposal.id}`, { status: 'AUTHORIZED' })
+      .expect(403);
+    const authorized = await admin.http
+      .patch(`/api/v1/agent-ops/proposals/${d.proposal.id}`, {
+        status: 'AUTHORIZED',
+        note: 'Pode seguir para a fase de execução quando existir.',
+      })
+      .expect(200);
+    expect(authorized.body).toMatchObject({
+      status: 'AUTHORIZED',
+      decidedBy: { id: admin.user.id },
+      decisionNote: 'Pode seguir para a fase de execução quando existir.',
+    });
+    const audit = await t.prisma.auditEvent.findFirstOrThrow({
+      where: { action: 'agent_ops.implementation_decided' },
+    });
+    expect(audit.after).toMatchObject({
+      implementationAuthorized: true,
+      executionStarted: false,
+      mergeAuthorized: false,
+      deployAuthorized: false,
+    });
+    const listed = (
+      await admin.http.get('/api/v1/agent-ops/findings?decision=APPROVED').expect(200)
+    ).body;
+    expect(listed[0].proposal).toMatchObject({ id: d.proposal.id, status: 'AUTHORIZED' });
+
+    // Authorization requires the recommendation to stay approved.
+    await admin.http
+      .patch(`/api/v1/agent-ops/proposals/${d.proposal.id}`, { status: 'PROPOSED' })
+      .expect(200);
+    await admin.http
+      .patch(`/api/v1/agent-ops/findings/${f1.id}`, { decision: 'DEFERRED' })
+      .expect(200);
+    const stale = await admin.http
+      .patch(`/api/v1/agent-ops/proposals/${d.proposal.id}`, { status: 'AUTHORIZED' })
+      .expect(409);
+    expect(stale.body.type).toBe('/problems/finding-not-approved');
+  });
+
+  it('fails a proposal request whose planner registers nothing', async () => {
+    const admin = await signedIn(t, Role.ADMIN);
+    const first = (
+      await admin.http.post('/api/v1/agent-ops/requests', { prompt: PROMPT }).expect(202)
+    ).body;
+    await t.app.get(AgentOpsWorker).runOnce();
+    const f1 = (await admin.http.get(`/api/v1/agent-ops/requests/${first.id}`).expect(200)).body
+      .findings[0];
+    await admin.http
+      .patch(`/api/v1/agent-ops/findings/${f1.id}`, { decision: 'APPROVED' })
+      .expect(200);
+    script = (p) => (kind(p) === 'planner' ? done('Não consegui.') : happyScript()(p));
+    const req = (await admin.http.post(`/api/v1/agent-ops/findings/${f1.id}/propose`).expect(202))
+      .body;
+    await t.app.get(AgentOpsWorker).runOnce();
+    const d = (await admin.http.get(`/api/v1/agent-ops/requests/${req.id}`).expect(200)).body;
+    expect(d).toMatchObject({ status: 'FAILED', errorCode: 'no-proposal', proposal: null });
   });
 
   it('is admin-only', async () => {

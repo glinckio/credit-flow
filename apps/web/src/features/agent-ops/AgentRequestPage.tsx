@@ -1,6 +1,9 @@
 import {
   type AgentRequestDetail,
+  type AgentProposalView,
   type AgentRunComparison,
+  PROPOSAL_STATUS_LABELS,
+  type ImplementationProposalStatus,
   type EarlierFindingRef,
   RECOMMENDATION_DECISION_LABELS,
   type AgentTaskView,
@@ -10,13 +13,15 @@ import {
   isActiveAgentRequest,
 } from '@creditflow/shared';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Ban } from 'lucide-react';
+import { ArrowLeft, Ban, Check, RotateCcw, X } from 'lucide-react';
+import { useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { toast } from 'sonner';
 import { ErrorState } from '@/app/pages/ErrorState';
 import { PageHeader } from '@/components/page-header';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
+import { Input } from '@/components/ui/input';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Spinner } from '@/components/ui/spinner';
@@ -33,6 +38,8 @@ export function AgentRequestPage() {
   const { data: me } = useCurrentUser();
   const canRequest = me?.permissions.includes(Permission.AGENT_OPS_REQUEST) ?? false;
   const canReview = me?.permissions.includes(Permission.AGENT_OPS_REVIEW) ?? false;
+  const canAuthorize =
+    me?.permissions.includes(Permission.AGENT_OPS_AUTHORIZE_IMPLEMENTATION) ?? false;
 
   const req = useQuery({
     queryKey: agentOpsKeys.request(id),
@@ -135,7 +142,10 @@ export function AgentRequestPage() {
         </Card>
 
         {r.parentFinding && (
-          <Alert variant="info" title={`Aprofundamento do achado ${r.parentFinding.ref}`}>
+          <Alert
+            variant="info"
+            title={`${r.purpose === 'PROPOSAL' ? 'Proposta de implementação para' : 'Aprofundamento do achado'} ${r.parentFinding.ref}`}
+          >
             {r.parentFinding.title} ·{' '}
             <Link
               to={`/admin/agentic/solicitacoes/${r.parentFinding.requestId}`}
@@ -146,7 +156,9 @@ export function AgentRequestPage() {
           </Alert>
         )}
 
-        {r.comparison && <ComparisonCard comparison={r.comparison} />}
+        {r.proposal && <ProposalCard proposal={r.proposal} canAuthorize={canAuthorize} />}
+
+        {r.comparison && r.purpose !== 'PROPOSAL' && <ComparisonCard comparison={r.comparison} />}
 
         {r.report && (
           <Card>
@@ -331,6 +343,154 @@ function ComparisonCard({ comparison: c }: { comparison: AgentRunComparison }) {
           <div>
             <p className="font-medium">Não reapareceram</p>
             <EarlierList items={c.notSeenAgain} />
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+/** Phase 5: the implementation proposal and the separate "authorize implementation" step. */
+function ProposalCard({
+  proposal: p,
+  canAuthorize,
+}: {
+  proposal: AgentProposalView;
+  canAuthorize: boolean;
+}) {
+  const qc = useQueryClient();
+  const [note, setNote] = useState('');
+  const decide = useMutation({
+    mutationFn: (status: ImplementationProposalStatus) =>
+      api.patch<AgentProposalView>(`/agent-ops/proposals/${p.id}`, {
+        status,
+        note: note.trim() || undefined,
+      }),
+    onSuccess: () => {
+      setNote('');
+      void qc.invalidateQueries({ queryKey: agentOpsKeys.all });
+    },
+    onError: (err) => toast.error(errorMessage(err)),
+  });
+  const stillApproved = p.finding.decision === 'APPROVED';
+  const section = (title: string, items: string[]) =>
+    items.length > 0 && (
+      <div>
+        <p className="font-medium">{title}</p>
+        <ul className="ml-5 list-disc space-y-0.5">
+          {items.map((t, i) => (
+            <li key={i}>{t}</li>
+          ))}
+        </ul>
+      </div>
+    );
+  return (
+    <Card data-testid="proposal">
+      <CardHeader>
+        <CardTitle className="flex flex-wrap items-center gap-2">
+          Proposta de implementação
+          <Badge
+            variant={
+              p.status === 'AUTHORIZED'
+                ? 'success'
+                : p.status === 'DECLINED'
+                  ? 'outline'
+                  : 'secondary'
+            }
+          >
+            {PROPOSAL_STATUS_LABELS[p.status]}
+          </Badge>
+          <Badge variant="outline">Esforço {PLAN_EFFORT_LABELS[p.plan.effort].toLowerCase()}</Badge>
+        </CardTitle>
+        <CardDescription>
+          Somente texto, escrito pelo planejador de implementação a partir do código. Nada foi
+          alterado.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm">
+        <p>{p.summary}</p>
+        <div>
+          <p className="font-medium">Arquivos</p>
+          <ul className="space-y-1">
+            {p.plan.files.map((f) => (
+              <li key={f.path}>
+                <code className="rounded bg-muted px-1.5 py-0.5 text-xs">{f.path}</code>{' '}
+                {f.isNew && <Badge variant="outline">novo</Badge>} {f.change}
+              </li>
+            ))}
+          </ul>
+        </div>
+        <div>
+          <p className="font-medium">Passos</p>
+          <ol className="ml-5 list-decimal space-y-0.5">
+            {p.plan.steps.map((s, i) => (
+              <li key={i}>{s}</li>
+            ))}
+          </ol>
+        </div>
+        {section('Testes', p.plan.tests)}
+        {section('Riscos', p.plan.risks)}
+        <div>
+          <p className="font-medium">Como desfazer</p>
+          <p className="text-muted-foreground">{p.plan.rollback}</p>
+        </div>
+        {section('Fora do escopo', p.plan.outOfScope)}
+
+        <Alert variant="warning" title="Autorizar a implementação não executa nada">
+          A execução em ambiente isolado ainda não existe (Fase 6). Quando existir, abrirá só um PR
+          para revisão humana; merge e deploy sempre exigirão autorizações próprias.
+        </Alert>
+        {p.status !== 'PROPOSED' && (
+          <p className="text-xs text-muted-foreground">
+            {PROPOSAL_STATUS_LABELS[p.status]} por {p.decidedBy?.name ?? '—'} em{' '}
+            {formatDateTime(p.decidedAt)}
+            {p.decisionNote ? ` — “${p.decisionNote}”` : ''}
+          </p>
+        )}
+        {canAuthorize && (
+          <div className="flex flex-wrap items-center gap-2">
+            {p.status === 'PROPOSED' ? (
+              <>
+                <Input
+                  aria-label="Nota da decisão sobre a proposta"
+                  placeholder="Nota (opcional)"
+                  maxLength={500}
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                  className="h-8 max-w-xs"
+                />
+                <Button
+                  size="sm"
+                  onClick={() => decide.mutate('AUTHORIZED')}
+                  disabled={decide.isPending || !stillApproved}
+                  title={stillApproved ? undefined : 'A recomendação não está mais aprovada'}
+                >
+                  <Check aria-hidden /> Autorizar implementação
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => decide.mutate('DECLINED')}
+                  disabled={decide.isPending}
+                >
+                  <X aria-hidden /> Recusar
+                </Button>
+              </>
+            ) : (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => decide.mutate('PROPOSED')}
+                disabled={decide.isPending}
+              >
+                <RotateCcw aria-hidden /> Reabrir decisão
+              </Button>
+            )}
+            {!stillApproved && (
+              <span className="text-xs text-muted-foreground">
+                A recomendação {p.finding.ref} não está mais aprovada.
+              </span>
+            )}
           </div>
         )}
       </CardContent>

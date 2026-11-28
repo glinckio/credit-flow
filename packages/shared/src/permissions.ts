@@ -35,6 +35,11 @@ export const Permission = {
   AGENT_OPS_REQUEST: 'agent_ops.request',
   /** Approve, reject or defer agent recommendations (never authorizes implementation). Admin only. */
   AGENT_OPS_REVIEW: 'agent_ops.review',
+  /**
+   * Authorize the IMPLEMENTATION of an approved recommendation (Phase 5), a step
+   * separate from approving it. Executes nothing; never authorizes merge or deploy.
+   */
+  AGENT_OPS_AUTHORIZE_IMPLEMENTATION: 'agent_ops.authorize_implementation',
 } as const;
 export type Permission = (typeof Permission)[keyof typeof Permission];
 
@@ -63,6 +68,7 @@ export const ROLE_PERMISSIONS: Readonly<Record<Role, readonly Permission[]>> = {
     P.AGENT_OPS_READ,
     P.AGENT_OPS_REQUEST,
     P.AGENT_OPS_REVIEW,
+    P.AGENT_OPS_AUTHORIZE_IMPLEMENTATION,
   ],
   [Role.ANALYST]: [
     P.DASHBOARD_READ,

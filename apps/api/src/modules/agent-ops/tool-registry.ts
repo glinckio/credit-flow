@@ -8,6 +8,7 @@ import {
 import type { AgentTool } from '../../common/ai/tool-agent.js';
 import type { RepositorySandbox } from '../../common/ai/repository-sandbox.js';
 import type { AgentDataSource } from './agent-data.service.js';
+import { type ProposalSink, proposalInputSchema, validateProposal } from './proposal.js';
 
 /**
  * Tool Registry (ADR-0013). Every tool an agent may receive is declared here,
@@ -43,6 +44,8 @@ export interface ToolContext {
   data: AgentDataSource;
   /** The running request (excluded from "previous findings"). */
   requestId: string;
+  /** Only for the implementation planner (Phase 5). */
+  proposals?: ProposalSink;
 }
 
 /** code: repository files; aggregate: counts, rates, costs, versions, agent-written titles. */
@@ -212,6 +215,25 @@ export const TOOL_REGISTRY: readonly ToolDefinition[] = [
     }),
   },
   {
+    name: 'submit_proposal',
+    access: 'record',
+    dataClass: 'code',
+    description: 'Registra a proposta de implementação (somente texto; nada é executado).',
+    build: ({ repo, proposals }) => ({
+      name: 'submit_proposal',
+      description:
+        'Registra UMA proposta de implementação para o achado aprovado: resumo, arquivos (existentes ou novos), passos, testes, riscos, rollback e esforço. É só texto para revisão humana; nada é alterado no código.',
+      input_schema: proposalInputSchema as unknown as AgentTool['input_schema'],
+      run: async (i) => {
+        if (!proposals) throw new Error('Esta tarefa não registra propostas.');
+        if (proposals.submitted())
+          throw new Error('A proposta já foi registrada; finalize com o resumo.');
+        await proposals.submit(await validateProposal(i, repo));
+        return 'Proposta registrada. Finalize com um resumo curto.';
+      },
+    }),
+  },
+  {
     name: 'get_ai_metrics',
     access: 'read',
     dataClass: 'aggregate',
@@ -348,6 +370,11 @@ export function summarizeToolInput(tool: string, input: unknown): Record<string,
       return { decision: s(i.decision, 20) ?? null, category: s(i.category, 20) ?? null };
     case 'get_role_agent_report':
       return {};
+    case 'submit_proposal':
+      return {
+        files: Array.isArray(i.files) ? i.files.length : 0,
+        effort: s(i.effort, 2) ?? null,
+      };
     case 'submit_finding':
       return { title: s(i.title, 120), severity: s(i.severity, 20), category: s(i.category, 20) };
     default:

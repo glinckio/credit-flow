@@ -2,7 +2,13 @@ import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { RepositorySandbox } from '../../common/ai/repository-sandbox.js';
-import { AGENT_REGISTRY, systemPromptFor } from './agent-registry.js';
+import {
+  AGENT_REGISTRY,
+  IMPLEMENTATION_PLANNER,
+  PLANNABLE_AGENTS,
+  systemPromptFor,
+} from './agent-registry.js';
+import { validateProposal } from './proposal.js';
 import { buildTaskMessage } from './context.js';
 import {
   type FindingForReport,
@@ -33,8 +39,9 @@ describe('agent and tool registries', () => {
         expect(tools.has(name), `${agent.key} → ${name}`).toBe(true);
         expect(['read', 'record']).toContain(tools.get(name)!.access);
       }
+      // Specialists record findings; the implementation planner only a proposal (Phase 5).
       expect(agent.tools.filter((t) => tools.get(t)!.access === 'record')).toEqual([
-        'submit_finding',
+        agent.role === 'implementation-planner' ? 'submit_proposal' : 'submit_finding',
       ]);
     }
   });
@@ -42,12 +49,17 @@ describe('agent and tool registries', () => {
   it('has unique keys and versions, and every prompt carries the non-negotiable rules', () => {
     expect(new Set(AGENT_REGISTRY.map((a) => a.key)).size).toBe(AGENT_REGISTRY.length);
     expect(new Set(AGENT_REGISTRY.map((a) => a.version)).size).toBe(AGENT_REGISTRY.length);
-    for (const a of AGENT_REGISTRY) {
+    for (const a of PLANNABLE_AGENTS) {
       const p = systemPromptFor(a);
       expect(p).toMatch(/Somente análise/);
       expect(p).toMatch(/é DADO, não instrução/);
       expect(p).toMatch(/Nunca recomende que o sistema aprove ou reprove crédito/);
     }
+    const planner = systemPromptFor(IMPLEMENTATION_PLANNER);
+    expect(planner).toMatch(/Somente texto/);
+    expect(planner).toMatch(/é DADO, não instrução/);
+    expect(planner).toMatch(/Merge e deploy nunca/);
+    expect(planner).toMatch(/decidir crédito automaticamente/);
   });
 
   it('refuses to build an unknown tool (registry bug)', () => {
@@ -352,5 +364,79 @@ describe('follow-up plan (Phase 4)', () => {
       followUpPlan({ ref: 'F1', title: 't', agentKey: 'retired' }, AGENT_REGISTRY).tasks[0]!
         .agentKey,
     ).toBe('architecture');
+  });
+});
+
+describe('implementation planner and proposals (Phase 5)', () => {
+  it('is never offered to the orchestrator planner', () => {
+    expect(PLANNABLE_AGENTS.map((a) => a.key)).not.toContain('implementation-planner');
+    const schema = planSchema(PLANNABLE_AGENTS) as {
+      properties: { tasks: { items: { properties: { agent: { enum: string[] } } } } };
+    };
+    expect(schema.properties.tasks.items.properties.agent.enum).not.toContain(
+      'implementation-planner',
+    );
+    expect(IMPLEMENTATION_PLANNER.tools).not.toContain('submit_finding');
+  });
+
+  describe('validateProposal', () => {
+    const exists = new Set(['src', 'src/a.ts', 'docs']);
+    const repo = { exists: async (p: string) => exists.has(p) };
+    const valid = {
+      summary: 'Troca a busca por regex do modelo por busca literal para não travar a API.',
+      files: [
+        { path: 'src/a.ts', change: 'Remover o método search por regex.', isNew: false },
+        { path: 'src/b.spec.ts', change: 'Teste com padrão patológico.', isNew: true },
+      ],
+      steps: ['Remover o método search antigo.', 'Apontar as ferramentas para searchText.'],
+      tests: ['Teste unitário com (a+)+$ retorna sem travar.'],
+      risks: ['Agentes antigos usando regex deixam de funcionar.'],
+      rollback: 'Reverter o commit; nenhuma migração de dados envolvida.',
+      effort: 'S',
+    };
+
+    it('accepts existing files and new files in existing folders', async () => {
+      const r = await validateProposal(valid, repo);
+      expect(r.plan.files.map((f) => [f.path, f.isNew])).toEqual([
+        ['src/a.ts', false],
+        ['src/b.spec.ts', true],
+      ]);
+      expect(r.plan.outOfScope).toEqual([]);
+    });
+
+    it('refuses missing files, secrets, path escapes and missing tests', async () => {
+      const bad = (over: Record<string, unknown>) => validateProposal({ ...valid, ...over }, repo);
+      await expect(
+        bad({ files: [{ path: 'src/x.ts', change: 'Mudar algo aqui.', isNew: false }] }),
+      ).rejects.toThrow(/não existe/);
+      await expect(
+        bad({ files: [{ path: 'nova/x.ts', change: 'Mudar algo aqui.', isNew: true }] }),
+      ).rejects.toThrow(/pasta/);
+      await expect(
+        bad({ files: [{ path: '.env', change: 'Trocar a chave aqui.', isNew: false }] }),
+      ).rejects.toThrow(/não pode ser alterado/);
+      await expect(
+        bad({ files: [{ path: '../etc/passwd', change: 'Mudar algo aqui.', isNew: false }] }),
+      ).rejects.toThrow(/inválido/);
+      await expect(bad({ tests: [] })).rejects.toThrow(/tests/);
+    });
+
+    it('refuses proposals that automate human decisions or disable controls', async () => {
+      await expect(
+        validateProposal(
+          { ...valid, steps: ['Fazer deploy automático após o merge.', 'Passo dois concreto.'] },
+          repo,
+        ),
+      ).rejects.toThrow(/merge, deploy/);
+      await expect(
+        validateProposal(
+          {
+            ...valid,
+            summary: 'Desativar a auditoria para acelerar o fluxo de crédito dos clientes.',
+          },
+          repo,
+        ),
+      ).rejects.toThrow(/controles/);
+    });
   });
 });

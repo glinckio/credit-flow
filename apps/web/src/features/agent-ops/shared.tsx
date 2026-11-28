@@ -2,6 +2,7 @@ import {
   AGENT_CATEGORY_LABELS,
   AGENT_SEVERITY_LABELS,
   AGENT_FOLLOW_UP_QUESTION_MAX,
+  PROPOSAL_STATUS_LABELS,
   type AgentFindingView,
   type AgentRequestDetail,
   type AgentRequestStatus,
@@ -9,7 +10,7 @@ import {
   type RecommendationDecision,
 } from '@creditflow/shared';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Check, Clock, RotateCcw, Search, X } from 'lucide-react';
+import { Check, Clock, FileCode2, RotateCcw, Search, X } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { toast } from 'sonner';
@@ -70,6 +71,18 @@ export function FindingCard({
       void navigate(`/admin/agentic/solicitacoes/${req.id}`);
     },
   });
+  const [proposing, setProposing] = useState(false);
+  const propose = useMutation({
+    mutationFn: () => api.post<AgentRequestDetail>(`/agent-ops/findings/${f.id}/propose`),
+    onSuccess: (req) => {
+      setProposing(false);
+      toast.success(`Proposta de implementação de ${f.ref} solicitada.`);
+      void qc.invalidateQueries({ queryKey: agentOpsKeys.all });
+      void navigate(`/admin/agentic/solicitacoes/${req.id}`);
+    },
+  });
+  const canPropose =
+    canRequest && f.decision === 'APPROVED' && (!f.proposal || f.proposal.status === 'DECLINED');
   const decide = useMutation({
     mutationFn: (decision: RecommendationDecision) =>
       api.patch<AgentFindingView>(`/agent-ops/findings/${f.id}`, {
@@ -102,6 +115,13 @@ export function FindingCard({
           <Badge variant="warning" title="Encontrado de novo em análises posteriores">
             Reapareceu em {f.recurrenceCount} {f.recurrenceCount === 1 ? 'análise' : 'análises'}
           </Badge>
+        )}
+        {f.proposal && (
+          <Link to={`/admin/agentic/solicitacoes/${f.proposal.requestId}`}>
+            <Badge variant={f.proposal.status === 'AUTHORIZED' ? 'success' : 'secondary'}>
+              Proposta: {PROPOSAL_STATUS_LABELS[f.proposal.status].toLowerCase()}
+            </Badge>
+          </Link>
         )}
         <Badge variant={DECISION_VARIANT[f.decision]} className="ml-auto">
           {RECOMMENDATION_DECISION_LABELS[f.decision]}
@@ -152,6 +172,34 @@ export function FindingCard({
           <Search aria-hidden /> Investigar mais
         </Button>
       )}
+      {canPropose && (
+        <Button size="sm" variant="ghost" className="mt-2" onClick={() => setProposing(true)}>
+          <FileCode2 aria-hidden /> Gerar proposta de implementação
+        </Button>
+      )}
+      <Dialog
+        open={proposing}
+        onOpenChange={(o) => {
+          if (!o) {
+            setProposing(false);
+            propose.reset();
+          }
+        }}
+        title={`Gerar proposta de implementação para ${f.ref}?`}
+        description="O planejador de implementação vai ler o código e escrever a proposta: arquivos, passos, testes, riscos e rollback. É só texto — nada é alterado no código. Tem custo, com os mesmos limites de qualquer solicitação. Depois, autorizar a implementação é um passo separado."
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setProposing(false)}>
+              Voltar
+            </Button>
+            <Button onClick={() => propose.mutate()} loading={propose.isPending}>
+              Confirmar
+            </Button>
+          </>
+        }
+      >
+        {propose.isError && <Alert variant="destructive" title={errorMessage(propose.error)} />}
+      </Dialog>
       <Dialog
         open={investigating}
         onOpenChange={(o) => {

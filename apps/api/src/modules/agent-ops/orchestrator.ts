@@ -12,14 +12,21 @@ import { Prisma, type PrismaClient } from '../../generated/prisma/client.js';
 import { type AgentRunResult, runToolAgent } from '../../common/ai/tool-agent.js';
 import { structuredCall } from '../../common/ai/structured-call.js';
 import { RepositorySandbox } from '../../common/ai/repository-sandbox.js';
-import { AGENT_REGISTRY, agentByKey, systemPromptFor } from './agent-registry.js';
+import {
+  IMPLEMENTATION_PLANNER,
+  PLANNABLE_AGENTS,
+  agentByKey,
+  systemPromptFor,
+} from './agent-registry.js';
 import type { AgentDataSource } from './agent-data.service.js';
 import { buildTaskMessage } from './context.js';
 import { type DedupCandidate, duplicateMessage, findDuplicate } from './dedup.js';
+import type { ProposalSink } from './proposal.js';
 import {
   type FindingForReport,
   type Plan,
   followUpPlan,
+  proposalPlan,
   REPORT_SYSTEM_PROMPT,
   deterministicPlan,
   deterministicReport,
@@ -57,6 +64,7 @@ type Db = Pick<
   | 'agentToolCall'
   | 'agentFinding'
   | 'agentFindingRecurrence'
+  | 'agentImplementationProposal'
   | 'auditEvent'
   | '$transaction'
 >;
@@ -148,9 +156,12 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
     }
 
     let plan: Plan;
-    if (parent) {
+    if (req.purpose === 'PROPOSAL' && parent) {
+      // Phase 5: the implementation planner writes one proposal; no planner call.
+      plan = proposalPlan(parent, IMPLEMENTATION_PLANNER);
+    } else if (parent) {
       // "Investigar mais": one task for the agent that found it, no planner call.
-      plan = followUpPlan(parent, AGENT_REGISTRY);
+      plan = followUpPlan(parent, PLANNABLE_AGENTS);
     } else {
       const planCall = await structuredCall(client, {
         model,
@@ -158,9 +169,9 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
         timeoutMs: deps.requestTimeoutMs,
         signal: deps.signal,
         maxTokens: 4000,
-        system: planSystemPrompt(AGENT_REGISTRY, req.maxTasks),
+        system: planSystemPrompt(PLANNABLE_AGENTS, req.maxTasks),
         content: [{ type: 'text', text: planUserMessage(req.prompt) }],
-        schema: planSchema(AGENT_REGISTRY),
+        schema: planSchema(PLANNABLE_AGENTS),
       });
       addUsage(
         planCall.usage.inputTokens,
@@ -168,19 +179,19 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
         requestCostUsd(model, planCall.usage.inputTokens, planCall.usage.outputTokens),
       );
       if (planCall.kind === 'ok') {
-        const v = validatePlan(planCall.output, AGENT_REGISTRY, req.maxTasks);
+        const v = validatePlan(planCall.output, PLANNABLE_AGENTS, req.maxTasks);
         plan = v.ok
           ? v.plan
           : deterministicPlan(
               req.prompt,
-              AGENT_REGISTRY,
+              PLANNABLE_AGENTS,
               req.maxTasks,
               `plano do modelo inválido: ${v.reason}`,
             );
       } else {
         plan = deterministicPlan(
           req.prompt,
-          AGENT_REGISTRY,
+          PLANNABLE_AGENTS,
           req.maxTasks,
           `falha do provedor: ${planCall.code}`,
         );
@@ -226,6 +237,7 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
       .map((f) => ({ ...f, sameRequest: false }));
     const reserve = reserveFor(maxCost);
     let cancelled = false;
+    let proposalRecorded = false;
 
     for (const [index, task] of tasks.entries()) {
       const agent = agentByKey(task.agentKey)!;
@@ -255,6 +267,26 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
       });
       let taskFindings = 0;
       let toolSeq = 0;
+      let taskProposal = false;
+      const proposals: ProposalSink | undefined =
+        agent.role === 'implementation-planner' && parent
+          ? {
+              submitted: () => taskProposal,
+              submit: async (draft) => {
+                await db.agentImplementationProposal.create({
+                  data: {
+                    requestId,
+                    taskId: task.id,
+                    findingId: parent.id,
+                    summary: draft.summary,
+                    plan: draft.plan as unknown as Prisma.InputJsonValue,
+                  },
+                });
+                taskProposal = true;
+                proposalRecorded = true;
+              },
+            }
+          : undefined;
       const sink = {
         count: () => taskFindings,
         submit: async (draft: FindingDraft) => {
@@ -301,7 +333,13 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
             decided,
             parent: parent ?? undefined,
           }),
-          tools: buildTools(agent.tools, { repo, findings: sink, data: deps.data, requestId }),
+          tools: buildTools(agent.tools, {
+            repo,
+            findings: sink,
+            data: deps.data,
+            requestId,
+            proposals,
+          }),
           maxTurns: req.maxTurnsPerTask,
           maxCostUsd: perTask,
           maxTokens: 8000,
@@ -344,7 +382,7 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
       const status: AgentTaskStatus =
         result.stop === 'cancelled'
           ? AgentTaskStatus.CANCELLED
-          : result.stop === 'done' || taskFindings > 0
+          : result.stop === 'done' || taskFindings > 0 || taskProposal
             ? AgentTaskStatus.SUCCEEDED
             : AgentTaskStatus.FAILED;
       const errorCode =
@@ -436,7 +474,12 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
       status = AgentRequestStatus.FAILED;
       errorCode = 'shutdown';
     } else if (cancelled || (await cancelRequested())) status = AgentRequestStatus.CANCELLED;
-    else if (findings.length === 0 && recurrences === 0) {
+    else if (req.purpose === 'PROPOSAL' && !proposalRecorded) {
+      status = AgentRequestStatus.FAILED;
+      errorCode = final.every((t) => t.errorCode === 'provider-error' || t.errorCode === 'refused')
+        ? 'provider-error'
+        : 'no-proposal';
+    } else if (req.purpose !== 'PROPOSAL' && findings.length === 0 && recurrences === 0) {
       status = AgentRequestStatus.FAILED;
       errorCode = final.every((t) => t.errorCode === 'provider-error' || t.errorCode === 'refused')
         ? 'provider-error'

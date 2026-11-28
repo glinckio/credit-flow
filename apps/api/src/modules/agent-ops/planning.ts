@@ -168,6 +168,30 @@ export function followUpPlan(
   };
 }
 
+/**
+ * Implementation proposal (Phase 5): one task for the implementation planner,
+ * about an APPROVED finding. The finding travels in the task context.
+ */
+export function proposalPlan(
+  parent: { ref: string; title: string },
+  planner: AgentDefinition,
+): Plan {
+  return {
+    source: 'DETERMINISTIC',
+    summary: `Proposta de implementação para o achado aprovado ${parent.ref} (sem chamada de planejamento).`,
+    tasks: [
+      {
+        agentKey: planner.key,
+        objective:
+          `Escreva a proposta de implementação da recomendação aprovada ${parent.ref} ("${parent.title.replace(/\s+/g, ' ').slice(0, 120)}"): leia os arquivos envolvidos e registre com submit_proposal os arquivos, passos, testes, riscos e rollback.`.slice(
+            0,
+            AGENT_OPS_LIMITS.objectiveMax,
+          ),
+      },
+    ],
+  };
+}
+
 // ──────────────────────────── consolidation ────────────────────────────
 
 export interface FindingForReport {

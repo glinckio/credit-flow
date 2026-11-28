@@ -7,7 +7,11 @@ import {
   type AgentOpsOverview,
   type AgentReport,
   type AgentRequestDetail,
+  type AgentProposalView,
+  type AgentRequestPurpose,
   type AgentRequestSummary,
+  type ImplementationPlan,
+  type ImplementationProposalStatus,
   type AgentRunComparison,
   type RecommendationDecision,
   SEVERITY_ORDER,
@@ -46,14 +50,28 @@ const summarySelect = {
   requestedBy: { select: { id: true, name: true } },
   _count: { select: { tasks: true, findings: true } },
   parentFinding: { select: { id: true, requestId: true, ref: true, title: true } },
+  purpose: true,
 } satisfies Prisma.AgentRequestSelect;
 type SummaryRow = Prisma.AgentRequestGetPayload<{ select: typeof summarySelect }>;
 
 const findingInclude = {
   decidedBy: { select: { id: true, name: true } },
   _count: { select: { recurrences: true } },
+  proposals: {
+    orderBy: { createdAt: 'desc' },
+    take: 1,
+    select: { id: true, requestId: true, status: true },
+  },
 } satisfies Prisma.AgentFindingInclude;
 type FindingRow = Prisma.AgentFindingGetPayload<{ include: typeof findingInclude }>;
+
+const proposalInclude = {
+  decidedBy: { select: { id: true, name: true } },
+  finding: { select: { ref: true, title: true, requestId: true, decision: true } },
+} satisfies Prisma.AgentImplementationProposalInclude;
+type ProposalRow = Prisma.AgentImplementationProposalGetPayload<{
+  include: typeof proposalInclude;
+}>;
 
 /**
  * Agentic Operations (ADR-0013) — governance layer used by the HTTP API.
@@ -102,7 +120,7 @@ export class AgentOpsService {
   }
 
   create(actor: AuthUser, rawPrompt: string): Promise<AgentRequestDetail> {
-    return this.enqueue(actor, rawPrompt, null);
+    return this.enqueue(actor, rawPrompt, null, 'ANALYSIS');
   }
 
   /**
@@ -124,13 +142,14 @@ export class AgentOpsService {
     ]
       .filter(Boolean)
       .join('\n');
-    return this.enqueue(actor, text, finding.id);
+    return this.enqueue(actor, text, finding.id, 'FOLLOW_UP');
   }
 
   private async enqueue(
     actor: AuthUser,
     rawPrompt: string,
     parentFindingId: string | null,
+    purpose: AgentRequestPurpose,
   ): Promise<AgentRequestDetail> {
     const { available, reason } = this.settings.view();
     if (!available)
@@ -170,6 +189,7 @@ export class AgentOpsService {
             prompt: screened.text,
             requestedById: actor.id,
             parentFindingId,
+            purpose,
             model: l.model,
             maxCostUsd: new Prisma.Decimal(l.maxCostUsd.toFixed(6)),
             maxTasks: l.maxTasks,
@@ -189,6 +209,7 @@ export class AgentOpsService {
             maxTasks: l.maxTasks,
             promptChars: screened.text.length,
             parentFindingId,
+            purpose,
           },
         });
         return req.id;
@@ -261,6 +282,7 @@ export class AgentOpsService {
           include: { toolCalls: { orderBy: { seq: 'asc' } } },
         },
         findings: { include: findingInclude },
+        proposal: { include: proposalInclude },
       },
     });
     if (!row) throw Problems.notFound('Solicitação');
@@ -298,6 +320,7 @@ export class AgentOpsService {
       })),
       findings: sortFindings(row.findings.map(toFinding)),
       comparison,
+      proposal: row.proposal ? toProposal(row.proposal) : null,
     };
   }
 
@@ -367,6 +390,89 @@ export class AgentOpsService {
       include: findingInclude,
     });
     return rows.map(toFinding);
+  }
+
+  /**
+   * Phase 5: asks the implementation planner for a proposal for an APPROVED
+   * finding. Text only; one open proposal per finding (a declined one may be
+   * regenerated). Same governance as any request.
+   */
+  async propose(actor: AuthUser, findingId: string): Promise<AgentRequestDetail> {
+    const finding = await this.prisma.agentFinding.findUnique({
+      where: { id: findingId },
+      include: { proposals: { where: { status: { in: ['PROPOSED', 'AUTHORIZED'] } }, take: 1 } },
+    });
+    if (!finding) throw Problems.notFound('Recomendação');
+    if (finding.decision !== 'APPROVED')
+      throw Problems.conflict(
+        'finding-not-approved',
+        'Só recomendações aprovadas recebem proposta de implementação',
+      );
+    if (finding.proposals.length)
+      throw Problems.conflict(
+        'proposal-exists',
+        'Esta recomendação já tem uma proposta aguardando decisão ou autorizada',
+      );
+    return this.enqueue(
+      actor,
+      `Proposta de implementação para a recomendação aprovada ${finding.ref} ("${finding.title}").`,
+      finding.id,
+      'PROPOSAL',
+    );
+  }
+
+  /**
+   * "Autorizar implementação" (Phase 5): a human step separate from approving
+   * the recommendation. Executes nothing — there is no executor yet (Phase 6) —
+   * and never authorizes merge or deploy.
+   */
+  async decideProposal(
+    actor: AuthUser,
+    id: string,
+    status: ImplementationProposalStatus,
+    note?: string,
+  ): Promise<AgentProposalView> {
+    const existing = await this.prisma.agentImplementationProposal.findUnique({
+      where: { id },
+      include: { finding: { select: { decision: true } } },
+    });
+    if (!existing) throw Problems.notFound('Proposta');
+    if (status === 'AUTHORIZED' && existing.finding.decision !== 'APPROVED')
+      throw Problems.conflict(
+        'finding-not-approved',
+        'A recomendação não está mais aprovada; reaprove-a antes de autorizar a implementação',
+      );
+    const cleanNote = note?.trim() ? note.trim().slice(0, 500) : null;
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const row = await tx.agentImplementationProposal.update({
+        where: { id },
+        data:
+          status === 'PROPOSED'
+            ? { status, decisionNote: null, decidedById: null, decidedAt: null }
+            : { status, decisionNote: cleanNote, decidedById: actor.id, decidedAt: new Date() },
+        include: proposalInclude,
+      });
+      await this.audit.record(tx, {
+        actorId: actor.id,
+        action: 'agent_ops.implementation_decided',
+        entityType: 'AgentImplementationProposal',
+        entityId: id,
+        before: { status: existing.status },
+        after: {
+          status,
+          findingId: existing.findingId,
+          requestId: existing.requestId,
+          hasNote: status !== 'PROPOSED' && cleanNote !== null,
+          implementationAuthorized: status === 'AUTHORIZED',
+          // Nothing runs from this step; later steps need their own authorizations.
+          executionStarted: false,
+          mergeAuthorized: false,
+          deployAuthorized: false,
+        },
+      });
+      return row;
+    });
+    return toProposal(updated);
   }
 
   async decide(
@@ -481,6 +587,7 @@ function toSummary(r: SummaryRow): AgentRequestSummary {
     errorCode: r.errorCode,
     cancelRequested: r.cancelRequestedAt !== null,
     parentFinding: r.parentFinding,
+    purpose: r.purpose,
     queuedAt: r.queuedAt.toISOString(),
     startedAt: iso(r.startedAt),
     finishedAt: iso(r.finishedAt),
@@ -508,6 +615,23 @@ function toFinding(f: FindingRow): AgentFindingView {
     decidedAt: iso(f.decidedAt),
     createdAt: f.createdAt.toISOString(),
     recurrenceCount: f._count.recurrences,
+    proposal: f.proposals[0] ?? null,
+  };
+}
+
+function toProposal(p: ProposalRow): AgentProposalView {
+  return {
+    id: p.id,
+    requestId: p.requestId,
+    findingId: p.findingId,
+    finding: p.finding,
+    summary: p.summary,
+    plan: p.plan as unknown as ImplementationPlan,
+    status: p.status,
+    decisionNote: p.decisionNote,
+    decidedBy: p.decidedBy,
+    decidedAt: iso(p.decidedAt),
+    createdAt: p.createdAt.toISOString(),
   };
 }
 

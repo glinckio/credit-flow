@@ -74,6 +74,66 @@ export const RecommendationDecision = {
 } as const;
 export type RecommendationDecision = ValueOf<typeof RecommendationDecision>;
 
+/** ANALYSIS: admin request; FOLLOW_UP: "Investigar mais"; PROPOSAL: implementation proposal (Phase 5). */
+export const AgentRequestPurpose = {
+  ANALYSIS: 'ANALYSIS',
+  FOLLOW_UP: 'FOLLOW_UP',
+  PROPOSAL: 'PROPOSAL',
+} as const;
+export type AgentRequestPurpose = ValueOf<typeof AgentRequestPurpose>;
+
+/**
+ * Implementation proposal (Phase 5). AUTHORIZED = "implementation authorized":
+ * a separate human step from approving the recommendation. It executes
+ * nothing; merge and deploy will always need their own authorizations.
+ */
+export const ImplementationProposalStatus = {
+  PROPOSED: 'PROPOSED',
+  AUTHORIZED: 'AUTHORIZED',
+  DECLINED: 'DECLINED',
+} as const;
+export type ImplementationProposalStatus = ValueOf<typeof ImplementationProposalStatus>;
+
+export const PROPOSAL_STATUS_LABELS: Readonly<Record<ImplementationProposalStatus, string>> = {
+  PROPOSED: 'Aguardando autorização',
+  AUTHORIZED: 'Implementação autorizada',
+  DECLINED: 'Implementação recusada',
+};
+
+export const PROPOSAL_LIMITS = {
+  summaryMin: 40,
+  text: 1000,
+  maxFiles: 20,
+  maxSteps: 15,
+  maxTests: 15,
+  maxRisks: 10,
+  note: 500,
+} as const;
+
+export interface ImplementationPlan {
+  files: Array<{ path: string; change: string; isNew: boolean }>;
+  steps: string[];
+  tests: string[];
+  risks: string[];
+  rollback: string;
+  outOfScope: string[];
+  effort: PlanEffort;
+}
+
+export interface AgentProposalView {
+  id: string;
+  requestId: string;
+  findingId: string;
+  finding: { ref: string; title: string; requestId: string; decision: RecommendationDecision };
+  summary: string;
+  plan: ImplementationPlan;
+  status: ImplementationProposalStatus;
+  decisionNote: string | null;
+  decidedBy: { id: string; name: string } | null;
+  decidedAt: string | null;
+  createdAt: string;
+}
+
 export const AGENT_SEVERITY_LABELS: Readonly<Record<AgentFindingSeverity, string>> = {
   CRITICAL: 'Crítica',
   HIGH: 'Alta',
@@ -210,7 +270,8 @@ export interface AgentRequestSummary {
   findingCount: number;
   errorCode: string | null;
   cancelRequested: boolean;
-  /** "Investigar mais" (Phase 4): the finding this request deepens. */
+  purpose: AgentRequestPurpose;
+  /** "Investigar mais" (Phase 4) or proposal (Phase 5): the finding this request is about. */
   parentFinding: { id: string; requestId: string; ref: string; title: string } | null;
   queuedAt: string;
   startedAt: string | null;
@@ -267,6 +328,8 @@ export interface AgentFindingView {
   createdAt: string;
   /** Later requests in which an agent found this again (refused as duplicate). */
   recurrenceCount: number;
+  /** Latest implementation proposal for this finding (Phase 5). */
+  proposal: { id: string; requestId: string; status: ImplementationProposalStatus } | null;
 }
 
 export type PlanHorizon = 'NOW' | 'NEXT' | 'LATER';
@@ -297,6 +360,8 @@ export interface AgentRequestDetail extends AgentRequestSummary {
   findings: AgentFindingView[];
   /** Comparison with earlier executions (Phase 4); null while running. */
   comparison: AgentRunComparison | null;
+  /** Phase 5: the proposal written by this request (purpose PROPOSAL). */
+  proposal: AgentProposalView | null;
 }
 
 /** Earlier finding referenced by a comparison. */
@@ -354,4 +419,6 @@ export const AGENT_OPS_SHARED_ENUMS = {
   AgentFindingSeverity,
   AgentFindingCategory,
   RecommendationDecision,
+  AgentRequestPurpose,
+  ImplementationProposalStatus,
 } as const;
