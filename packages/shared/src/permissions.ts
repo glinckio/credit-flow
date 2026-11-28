@@ -29,6 +29,8 @@ export const Permission = {
   AI_ANALYSIS_REQUEST: 'ai_analysis.request',
   /** Aggregated cost and quality of the AI analyses (no extracted content). Admin only. */
   AI_ANALYSIS_METRICS: 'ai_analysis.metrics',
+  /** Run the builder agent and review its improvement insights. Admin only. */
+  BUILDER_MANAGE: 'builder.manage',
 } as const;
 export type Permission = (typeof Permission)[keyof typeof Permission];
 
@@ -54,6 +56,7 @@ export const ROLE_PERMISSIONS: Readonly<Record<Role, readonly Permission[]>> = {
     P.DOCUMENT_UPLOAD,
     P.AI_ANALYSIS_READ,
     P.AI_ANALYSIS_METRICS,
+    P.BUILDER_MANAGE,
   ],
   [Role.ANALYST]: [
     P.DASHBOARD_READ,

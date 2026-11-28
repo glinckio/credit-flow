@@ -20,6 +20,7 @@
     "test",
     "prisma",
     "evals",
+    "agents",
     "prisma.config.ts",
     "vitest.config.ts",
     "vitest.integration.config.ts"

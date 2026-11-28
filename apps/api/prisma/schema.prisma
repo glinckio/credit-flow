@@ -106,6 +106,43 @@ enum FindingFeedbackVerdict {
   INCORRECT
 }
 
+// Builder (ADR-0012). Mirrors BUILDER_SHARED_ENUMS in @creditflow/shared.
+
+enum BuilderRunStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+}
+
+enum BuilderTrigger {
+  WEB
+  CLI
+}
+
+enum InsightCategory {
+  FEATURE
+  UX
+  QUALITY
+  PERFORMANCE
+  SECURITY
+  OBSERVABILITY
+  ACCESSIBILITY
+  DOCUMENTATION
+}
+
+enum InsightPriority {
+  HIGH
+  MEDIUM
+  LOW
+}
+
+enum InsightStatus {
+  NEW
+  ACCEPTED
+  DISMISSED
+}
+
 enum DocumentExtractionStatus {
   OK
   UNSUPPORTED
@@ -150,6 +187,8 @@ model User {
   auditEvents          AuditEvent[]
   aiAnalysesRequested  AiAnalysisRun[]
   aiFindingFeedback    AiFindingFeedback[]
+  builderRunsRequested BuilderRun[]
+  insightsReviewed     BuilderInsight[]
 
   @@map("users")
 }
@@ -461,6 +500,59 @@ model AiDocumentExtraction {
   @@unique([runId, documentId])
   @@index([documentId])
   @@map("ai_document_extractions")
+}
+
+// ──────────────────────────── Builder (ADR-0012) ────────────────────────────
+
+/// One run of the builder agent: reads the source code (read-only) and records insights.
+model BuilderRun {
+  id            String           @id @default(uuid()) @db.Uuid
+  trigger       BuilderTrigger
+  /// Admin who clicked "Gerar insights"; null for the CLI.
+  requestedById String?          @map("requested_by_id") @db.Uuid
+  status        BuilderRunStatus @default(QUEUED)
+  model         String
+  inputTokens   Int              @default(0) @map("input_tokens")
+  outputTokens  Int              @default(0) @map("output_tokens")
+  costUsd       Decimal?         @map("cost_usd") @db.Decimal(12, 6)
+  errorCode     String?          @map("error_code")
+  /// Short overview written by the agent at the end.
+  summary       String?
+  queuedAt      DateTime         @default(now()) @map("queued_at") @db.Timestamptz(3)
+  startedAt     DateTime?        @map("started_at") @db.Timestamptz(3)
+  finishedAt    DateTime?        @map("finished_at") @db.Timestamptz(3)
+
+  requestedBy User?            @relation(fields: [requestedById], references: [id], onDelete: Restrict)
+  insights    BuilderInsight[]
+
+  @@index([queuedAt])
+  @@map("builder_runs")
+}
+
+model BuilderInsight {
+  id           String          @id @default(uuid()) @db.Uuid
+  runId        String          @map("run_id") @db.Uuid
+  title        String          @db.VarChar(120)
+  category     InsightCategory
+  priority     InsightPriority
+  /// Part of the system, e.g. "Análise de IA", "Cadastro de clientes".
+  area         String          @db.VarChar(80)
+  description  String
+  rationale    String
+  suggestion   String
+  /// Repository-relative paths the insight is about.
+  files        String[]
+  status       InsightStatus   @default(NEW)
+  reviewedById String?         @map("reviewed_by_id") @db.Uuid
+  reviewedAt   DateTime?       @map("reviewed_at") @db.Timestamptz(3)
+  createdAt    DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  run        BuilderRun @relation(fields: [runId], references: [id], onDelete: Restrict)
+  reviewedBy User?      @relation(fields: [reviewedById], references: [id], onDelete: Restrict)
+
+  @@index([runId])
+  @@index([status, priority])
+  @@map("builder_insights")
 }
 
 // ─────────────────────────────── Audit ───────────────────────────────

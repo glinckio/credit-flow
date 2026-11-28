@@ -18,7 +18,9 @@
     "db:reset": "prisma migrate reset --force && tsx prisma/seed/index.ts",
     "eval:dataset": "tsx evals/cli/generate-dataset.ts",
     "eval:ai": "pnpm --filter @creditflow/shared build && tsx evals/cli/run-eval.ts",
-    "eval:narrative": "pnpm --filter @creditflow/shared build && tsx evals/cli/run-narrative-eval.ts"
+    "eval:narrative": "pnpm --filter @creditflow/shared build && tsx evals/cli/run-narrative-eval.ts",
+    "agents:test": "pnpm --filter @creditflow/shared build && pnpm build && tsx agents/run-agents.ts",
+    "builder:run": "pnpm --filter @creditflow/shared build && tsx agents/run-builder.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",

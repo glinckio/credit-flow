@@ -43,7 +43,12 @@ export default tseslint.config(
   },
   {
     // Seed and CLI scripts legitimately print to stdout.
-    files: ['apps/api/prisma/**/*.ts', 'apps/api/scripts/**/*.ts', 'apps/api/evals/cli/**/*.ts'],
+    files: [
+      'apps/api/prisma/**/*.ts',
+      'apps/api/scripts/**/*.ts',
+      'apps/api/evals/cli/**/*.ts',
+      'apps/api/agents/run-*.ts',
+    ],
     rules: { 'no-console': 'off' },
   },
 );

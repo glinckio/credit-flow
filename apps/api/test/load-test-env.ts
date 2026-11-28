@@ -19,5 +19,13 @@ export function loadTestEnv(): Record<string, string> {
     );
   }
   // Documents written by tests never mix with the development storage.
-  return { NODE_ENV: 'test', DATABASE_URL: testUrl, STORAGE_DIR: TEST_STORAGE_DIR };
+  // Tests never call a real model, whatever the developer's .env says: AI
+  // providers are replaced by recorded/scripted fakes in each suite.
+  return {
+    NODE_ENV: 'test',
+    DATABASE_URL: testUrl,
+    STORAGE_DIR: TEST_STORAGE_DIR,
+    AI_PROVIDER: 'disabled',
+    ANTHROPIC_API_KEY: '',
+  };
 }

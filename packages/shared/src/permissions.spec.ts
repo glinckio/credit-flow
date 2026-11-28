@@ -30,6 +30,7 @@ const EXPECTED: Record<Permission, Record<Role, boolean>> = {
   'ai_analysis.read': { ADMIN: true, ANALYST: true, OPERATOR: false },
   'ai_analysis.request': { ADMIN: false, ANALYST: true, OPERATOR: false },
   'ai_analysis.metrics': { ADMIN: true, ANALYST: false, OPERATOR: false },
+  'builder.manage': { ADMIN: true, ANALYST: false, OPERATOR: false },
 };
 
 describe('permission matrix', () => {

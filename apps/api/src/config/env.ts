@@ -47,6 +47,11 @@ export interface Env {
   AI_RETENTION_DAYS: number;
   /** Cost/abuse guard: a run over more documents fails without calling the model. */
   AI_MAX_DOCUMENTS_PER_RUN: number;
+  /** Builder (ADR-0012): repository the agent reads; empty = this repository. */
+  BUILDER_SOURCE_DIR: string | null;
+  /** The builder stops before a request once its estimated cost reaches this. */
+  BUILDER_MAX_COST_USD: number;
+  BUILDER_MAX_TURNS: number;
 }
 
 const LOG_LEVELS: Env['LOG_LEVEL'][] = [
@@ -162,6 +167,14 @@ export function validateEnv(raw: Record<string, unknown>): Env {
   const aiMaxDocuments = intIn('AI_MAX_DOCUMENTS_PER_RUN', 15, 1, 30);
   const aiRequestTimeoutMs = intIn('AI_REQUEST_TIMEOUT_MS', 60_000, 5_000, 600_000);
   const aiMaxPages = intIn('AI_MAX_PAGES_PER_DOCUMENT', 10, 1, 100);
+  const builderSourceDir = String(raw.BUILDER_SOURCE_DIR ?? '').trim() || null;
+  const builderCostRaw = raw.BUILDER_MAX_COST_USD;
+  const builderMaxCost =
+    builderCostRaw === undefined || builderCostRaw === '' ? 0.3 : Number(builderCostRaw);
+  if (!Number.isFinite(builderMaxCost) || builderMaxCost <= 0 || builderMaxCost > 5) {
+    errors.push('BUILDER_MAX_COST_USD must be a number greater than 0 and at most 5');
+  }
+  const builderMaxTurns = intIn('BUILDER_MAX_TURNS', 40, 5, 150);
 
   if (errors.length > 0) {
     throw new Error(`Invalid environment configuration:\n - ${errors.join('\n - ')}`);
@@ -189,5 +202,8 @@ export function validateEnv(raw: Record<string, unknown>): Env {
     AI_LEASE_MS: aiLeaseMs,
     AI_RETENTION_DAYS: aiRetentionDays,
     AI_MAX_DOCUMENTS_PER_RUN: aiMaxDocuments,
+    BUILDER_SOURCE_DIR: builderSourceDir,
+    BUILDER_MAX_COST_USD: builderMaxCost,
+    BUILDER_MAX_TURNS: builderMaxTurns,
   };
 }
