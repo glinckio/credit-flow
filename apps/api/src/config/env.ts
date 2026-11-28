@@ -39,12 +39,17 @@ export interface Env {
   AI_MAX_COST_USD_PER_RUN: number;
   /** Model recorded with every run; must be in ALLOWED_AI_MODELS. */
   AI_MODEL: AllowedAiModel;
-  /** Worker polling interval; 0 disables the background worker (tests drive it explicitly). */
+  /** Queue polling interval; 0 disables the queue worker (tests drive it explicitly). The retention purge has its own flag. */
   AI_WORKER_POLL_MS: number;
   /** A RUNNING run whose lease expired is marked FAILED (interrupted), never retried. */
   AI_LEASE_MS: number;
   /** Extracted content is purged after this many days. */
   AI_RETENTION_DAYS: number;
+  /**
+   * Hourly retention purge, independent of AI_WORKER_POLL_MS and of the AI
+   * being enabled; idempotent across processes. Default true (false in tests).
+   */
+  AI_RETENTION_PURGE_ENABLED: boolean;
   /** Cost/abuse guard: a run over more documents fails without calling the model. */
   AI_MAX_DOCUMENTS_PER_RUN: number;
   /**
@@ -181,6 +186,8 @@ export function validateEnv(raw: Record<string, unknown>): Env {
   const aiWorkerPollMs = intIn('AI_WORKER_POLL_MS', nodeEnv === 'test' ? 0 : 2000, 0, 60_000);
   const aiLeaseMs = intIn('AI_LEASE_MS', 300_000, 10_000, 3_600_000);
   const aiRetentionDays = intIn('AI_RETENTION_DAYS', 90, 1, 3650);
+  const aiPurgeEnabled = parseBool(raw.AI_RETENTION_PURGE_ENABLED, nodeEnv !== 'test');
+  if (aiPurgeEnabled === undefined) errors.push('AI_RETENTION_PURGE_ENABLED must be true or false');
   const aiMaxDocuments = intIn('AI_MAX_DOCUMENTS_PER_RUN', 15, 1, 30);
   const aiRequestTimeoutMs = intIn('AI_REQUEST_TIMEOUT_MS', 60_000, 5_000, 600_000);
   const aiMaxPages = intIn('AI_MAX_PAGES_PER_DOCUMENT', 10, 1, 100);
@@ -236,6 +243,7 @@ export function validateEnv(raw: Record<string, unknown>): Env {
     AI_WORKER_POLL_MS: aiWorkerPollMs,
     AI_LEASE_MS: aiLeaseMs,
     AI_RETENTION_DAYS: aiRetentionDays,
+    AI_RETENTION_PURGE_ENABLED: aiPurgeEnabled as boolean,
     AI_MAX_DOCUMENTS_PER_RUN: aiMaxDocuments,
     AGENT_OPS_ENABLED: agentOpsEnabled as boolean,
     AGENT_OPS_SOURCE_DIR: agentOpsSourceDir,

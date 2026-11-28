@@ -1,7 +1,7 @@
 import type Anthropic from '@anthropic-ai/sdk';
 import { type NarrativeInput, NARRATIVE_LIMITS, narrativeJsonSchema } from '@creditflow/shared';
 import type { ProviderErrorCode } from '../extraction/document-extractor.js';
-import { structuredCall } from '../provider/anthropic-structured-call.js';
+import { structuredCall } from '../../../common/ai/structured-call.js';
 import type { NarrativeWriter, NarrativeWriterResult } from './narrative-writer.js';
 
 /** Bump whenever SYSTEM_PROMPT or the instructions change. Recorded with every run. */

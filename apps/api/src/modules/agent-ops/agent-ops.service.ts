@@ -1,4 +1,5 @@
 import {
+  ACTIVE_AGENT_REQUEST_STATUSES,
   AGENT_REQUEST_TEXT_MESSAGES,
   type AgentFindingSeverity,
   type AgentFindingView,
@@ -6,7 +7,6 @@ import {
   type AgentOpsOverview,
   type AgentReport,
   type AgentRequestDetail,
-  type AgentRequestStatus,
   type AgentRequestSummary,
   type RecommendationDecision,
   SEVERITY_ORDER,
@@ -22,7 +22,7 @@ import type { AuthUser } from '../auth/auth-user.js';
 import { agentByKey } from './agent-registry.js';
 import { AgentOpsSettings } from './agent-ops.settings.js';
 
-const ACTIVE: AgentRequestStatus[] = ['QUEUED', 'PLANNING', 'RUNNING', 'CONSOLIDATING'];
+const ACTIVE = [...ACTIVE_AGENT_REQUEST_STATUSES];
 const startOfUtcDay = (d = new Date()) =>
   new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
 const usd = (v: { toFixed(n: number): string } | null | undefined) => (v ?? 0).toFixed(6);

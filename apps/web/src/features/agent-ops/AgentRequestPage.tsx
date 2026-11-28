@@ -101,10 +101,7 @@ export function AgentRequestPage() {
               {r.prompt}
             </blockquote>
             {active && (
-              <p className="flex items-center gap-2 text-sm text-muted-foreground">
-                <Spinner className="size-4" /> Executando fora da requisição; esta página se
-                atualiza sozinha.
-              </p>
+              <Spinner label="Executando em segundo plano; esta página se atualiza sozinha." />
             )}
           </CardContent>
         </Card>

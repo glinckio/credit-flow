@@ -25,14 +25,12 @@ export const AgentRequestStatus = {
 } as const;
 export type AgentRequestStatus = ValueOf<typeof AgentRequestStatus>;
 
-export const ACTIVE_AGENT_REQUEST_STATUSES: readonly AgentRequestStatus[] = [
-  'QUEUED',
-  'PLANNING',
-  'RUNNING',
-  'CONSOLIDATING',
-];
+/** Claimed by a worker: hold a lease that must be renewed (single source for every query). */
+export const CLAIMED_AGENT_REQUEST_STATUSES = ['PLANNING', 'RUNNING', 'CONSOLIDATING'] as const;
+/** Not finished: queued or claimed. */
+export const ACTIVE_AGENT_REQUEST_STATUSES = ['QUEUED', ...CLAIMED_AGENT_REQUEST_STATUSES] as const;
 export const isActiveAgentRequest = (s: AgentRequestStatus) =>
-  ACTIVE_AGENT_REQUEST_STATUSES.includes(s);
+  (ACTIVE_AGENT_REQUEST_STATUSES as readonly AgentRequestStatus[]).includes(s);
 
 export const AgentTaskStatus = {
   PENDING: 'PENDING',

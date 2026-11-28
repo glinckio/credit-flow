@@ -166,3 +166,74 @@ describe('runToolAgent — cancellation, deadline and trace (ADR-0013)', () => {
     expect(r.toolCalls[0]!.durationMs).toBeGreaterThanOrEqual(0);
   });
 });
+
+describe('runToolAgent — abort signal (ADR-0013, shutdown)', () => {
+  it('aborts the in-flight request and stops with "cancelled"', async () => {
+    const controller = new AbortController();
+    const seen: unknown[] = [];
+    const client = {
+      messages: {
+        create: (_p: unknown, opts?: { signal?: AbortSignal }) => {
+          seen.push(opts?.signal);
+          return new Promise((_, reject) =>
+            opts?.signal?.addEventListener('abort', () => reject(new Error('aborted'))),
+          );
+        },
+      },
+    } as unknown as Pick<Anthropic, 'messages'>;
+    const run = runToolAgent({ ...base, client, tools: [], signal: controller.signal });
+    controller.abort();
+    expect(await run).toMatchObject({ stop: 'cancelled', turns: 1 });
+    expect(seen[0]).toBe(controller.signal);
+  });
+
+  it('sends no request options when neither signal nor timeout is given (unchanged calls)', async () => {
+    const opts: unknown[] = [];
+    const client = {
+      messages: {
+        create: async (_p: unknown, o?: unknown) => {
+          opts.push(o);
+          return {
+            stop_reason: 'end_turn',
+            content: [],
+            usage: { input_tokens: 1, output_tokens: 1 },
+          };
+        },
+      },
+    } as unknown as Pick<Anthropic, 'messages'>;
+    await runToolAgent({ ...base, client, tools: [] });
+    expect(opts).toEqual([undefined]);
+  });
+});
+
+describe('runToolAgent — wrap-up reminder', () => {
+  const toolTurn = (id: string): Reply => ({
+    stop: 'tool_use',
+    content: [{ type: 'tool_use', id, name: 'echo', input: { v: id } }],
+  });
+
+  it('tells the agent once, with the tool results, that its turns are running out', async () => {
+    const { client, requests } = fakeClient(['a', 'b', 'c', 'd', 'e'].map(toolTurn));
+    const r = await runToolAgent({
+      ...base,
+      maxTurns: 5,
+      client,
+      tools: [echo],
+      wrapUpReminder: 'Registre agora.',
+    });
+    expect(r.stop).toBe('max_turns');
+    const reminders = requests.flatMap((q) =>
+      q.messages.flatMap((m) =>
+        Array.isArray(m.content)
+          ? m.content.filter((b) => b.type === 'text' && b.text === 'Registre agora.')
+          : [],
+      ),
+    );
+    // Sent after turn 2 (3 left) and then carried in the history: appears in requests 3, 4 and 5.
+    expect(reminders).toHaveLength(3);
+    const firstWith = requests.findIndex((q) =>
+      JSON.stringify(q.messages).includes('Registre agora.'),
+    );
+    expect(firstWith).toBe(2);
+  });
+});

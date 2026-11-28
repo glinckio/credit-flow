@@ -34,7 +34,7 @@ export const AGENT_REGISTRY: readonly AgentDefinition[] = [
     keywords: ['arquitetura', 'módulo', 'modulo', 'acoplamento', 'escalab', 'design', 'estrutura'],
     tools: READ_ONLY_ANALYSIS,
     effort: 'medium',
-    version: 'architecture-v1',
+    version: 'architecture-v2',
     focus: [
       'Foco: arquitetura. Verifique fronteiras entre módulos (um módulo só usa outro pelo service exportado),',
       'duplicação de regras fora de packages/shared, processos em segundo plano dentro da API, pontos únicos de falha,',
@@ -65,7 +65,7 @@ export const AGENT_REGISTRY: readonly AgentDefinition[] = [
     ],
     tools: READ_ONLY_ANALYSIS,
     effort: 'medium',
-    version: 'security-v1',
+    version: 'security-v2',
     focus: [
       'Foco: segurança. Verifique rotas sem permissão adequada, regras de objeto (responsável, visibilidade),',
       'validação de entrada, uploads, dados pessoais em logs/auditoria/prompts, envio de dados a provedores de IA,',
@@ -92,7 +92,7 @@ export const AGENT_REGISTRY: readonly AgentDefinition[] = [
     ],
     tools: READ_ONLY_ANALYSIS,
     effort: 'medium',
-    version: 'performance-v1',
+    version: 'performance-v2',
     focus: [
       'Foco: desempenho. Verifique consultas Prisma sem índice correspondente em prisma/schema.prisma, N+1,',
       'listas sem paginação ou com corte antes de ordenar, trabalho síncrono pesado no event loop, polling,',
@@ -117,7 +117,7 @@ export const AGENT_REGISTRY: readonly AgentDefinition[] = [
     ],
     tools: READ_ONLY_ANALYSIS,
     effort: 'medium',
-    version: 'quality-v1',
+    version: 'quality-v2',
     focus: [
       'Foco: qualidade e testes. Compare o código com os testes (*.spec.ts, test/integration, e2e/) e aponte',
       'comportamentos críticos sem teste, erros engolidos, duplicação relevante e código difícil de manter.',
@@ -143,7 +143,7 @@ export const AGENT_REGISTRY: readonly AgentDefinition[] = [
     ],
     tools: READ_ONLY_ANALYSIS,
     effort: 'medium',
-    version: 'operations-v1',
+    version: 'operations-v2',
     focus: [
       'Foco: operações. Verifique logs e correlação, métricas, alertas, validação de configuração (.env.example,',
       'src/config), artefatos de implantação, recuperação de falhas em workers, retenção e tetos de custo de IA.',
@@ -184,6 +184,9 @@ const SHARED_RULES = [
   '7. Não repita achados já registrados (lista na tarefa) nem decisões documentadas em docs/decisions sem fato novo.',
   '8. Leia com economia: comece pela estrutura e pela documentação, depois aprofunde onde houver sinal.',
   '9. Ao terminar, responda com um resumo curto (até 5 linhas). Escreva em português do Brasil.',
+  '10. Contexto atual: piloto com dados sintéticos e volume baixo, uma instância da API. Calibre a severidade ao',
+  '    risco de hoje. Se o problema só aparece com escala (muitos registros, várias instâncias), diga isso na',
+  '    descrição e não use HIGH ou CRITICAL apenas por crescimento hipotético.',
 ];
 
 export function systemPromptFor(agent: AgentDefinition): string {

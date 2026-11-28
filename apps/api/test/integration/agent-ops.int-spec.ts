@@ -1,5 +1,7 @@
 import type Anthropic from '@anthropic-ai/sdk';
-import { Role, cpfCheckDigits } from '@creditflow/shared';
+import { ACTIVE_AGENT_REQUEST_STATUSES, Role, cpfCheckDigits } from '@creditflow/shared';
+import { Test } from '@nestjs/testing';
+import { AppModule } from '../../src/app.module.js';
 import { Prisma } from '../../src/generated/prisma/client.js';
 import { AGENT_OPS_CLIENT } from '../../src/modules/agent-ops/agent-ops.settings.js';
 import { AgentOpsWorker } from '../../src/modules/agent-ops/agent-ops.worker.js';
@@ -447,5 +449,85 @@ describe('agentic operations without a model client (integration)', () => {
     const res = await admin.http.post('/api/v1/agent-ops/requests', { prompt: PROMPT }).expect(503);
     expect(res.body.type).toBe('/problems/agent-ops-unavailable');
     expect(await t.app.get(AgentOpsWorker).runOnce()).toBeNull();
+  });
+});
+
+describe('agentic operations runtime (integration)', () => {
+  let t: TestApp;
+  let script: (p: Params) => Reply | Promise<Reply>;
+  const calls: Params[] = [];
+  beforeAll(async () => {
+    t = await createTestApp((b) =>
+      b.overrideProvider(AGENT_OPS_CLIENT).useValue({
+        messages: {
+          create: async (p: Params) => {
+            calls.push(structuredClone(p));
+            return script(p);
+          },
+        },
+      }),
+    );
+  });
+  beforeEach(async () => {
+    await resetDatabase(t.prisma);
+    calls.length = 0;
+    script = happyScript();
+  });
+  afterAll(async () => {
+    await t?.close();
+  });
+
+  it('keeps the database "single active request" index in sync with the shared status list', async () => {
+    const [idx] = await t.prisma.$queryRaw<{ indexdef: string }[]>`
+      SELECT indexdef FROM pg_indexes WHERE indexname = 'agent_requests_single_active'`;
+    const listed = [...idx!.indexdef.matchAll(/'([A-Z_]+)'/g)].map((m) => m[1]).sort();
+    expect(listed).toEqual([...ACTIVE_AGENT_REQUEST_STATUSES].sort());
+  });
+
+  it('never runs the same request twice when two worker instances poll at once', async () => {
+    const admin = await signedIn(t, Role.ADMIN);
+    await admin.http.post('/api/v1/agent-ops/requests', { prompt: PROMPT }).expect(202);
+    // A second Nest instance without HTTP, like src/worker.ts, on the same database.
+    const other = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(AGENT_OPS_CLIENT)
+      .useValue({ messages: { create: async (p: Params) => (calls.push(p), script(p)) } })
+      .compile();
+    await other.init();
+    try {
+      const workers = [t.app.get(AgentOpsWorker), other.get(AgentOpsWorker)];
+      const claimed = await Promise.all([...workers, ...workers].map((w) => w.runOnce()));
+      expect(claimed.filter(Boolean)).toHaveLength(1);
+      expect(calls.filter((c) => kind(c) === 'plan')).toHaveLength(1);
+    } finally {
+      await other.close();
+    }
+  });
+
+  // Last: shutting the worker down makes it refuse further work in this app.
+  it('on shutdown, stops before the next model call and ends FAILED/shutdown keeping findings', async () => {
+    const admin = await signedIn(t, Role.ADMIN);
+    const worker = t.app.get(AgentOpsWorker);
+    const happy = happyScript();
+    let destroying: Promise<void> | null = null;
+    script = (p) => {
+      // SIGTERM arrives while the first specialist finishes its finding.
+      if (kind(p) === 'segurança' && turn(p) === 2 && !destroying)
+        destroying = worker.onModuleDestroy();
+      return happy(p);
+    };
+    const { id } = (
+      await admin.http.post('/api/v1/agent-ops/requests', { prompt: PROMPT }).expect(202)
+    ).body;
+    await worker.runOnce();
+    await destroying;
+    const d = (await admin.http.get(`/api/v1/agent-ops/requests/${id}`).expect(200)).body;
+    expect(d).toMatchObject({
+      status: 'FAILED',
+      errorCode: 'shutdown',
+      findingCount: 1,
+      report: { source: 'DETERMINISTIC', fallbackReason: 'API em desligamento' },
+    });
+    expect(calls.some((c) => ['desempenho', 'report'].includes(kind(c)))).toBe(false);
+    expect(await worker.runOnce()).toBeNull();
   });
 });

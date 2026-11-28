@@ -25,6 +25,7 @@ describe('validateEnv', () => {
       AI_WORKER_POLL_MS: 2000,
       AI_LEASE_MS: 300_000,
       AI_RETENTION_DAYS: 90,
+      AI_RETENTION_PURGE_ENABLED: true,
       AI_MAX_DOCUMENTS_PER_RUN: 15,
       AGENT_OPS_ENABLED: true,
       AGENT_OPS_SOURCE_DIR: null,
@@ -106,6 +107,18 @@ describe('validateEnv', () => {
     expect(validateEnv({ DATABASE_URL: DB, NODE_ENV: 'test' }).AI_WORKER_POLL_MS).toBe(0);
     expect(() => validateEnv({ DATABASE_URL: DB, AI_RETENTION_DAYS: '0' })).toThrow(
       /AI_RETENTION_DAYS/,
+    );
+  });
+
+  it('keeps the retention purge on outside tests, independent of the worker polling', () => {
+    expect(
+      validateEnv({ DATABASE_URL: DB, AI_WORKER_POLL_MS: '0' }).AI_RETENTION_PURGE_ENABLED,
+    ).toBe(true);
+    expect(validateEnv({ DATABASE_URL: DB, NODE_ENV: 'test' }).AI_RETENTION_PURGE_ENABLED).toBe(
+      false,
+    );
+    expect(() => validateEnv({ DATABASE_URL: DB, AI_RETENTION_PURGE_ENABLED: 'x' })).toThrow(
+      /AI_RETENTION_PURGE_ENABLED/,
     );
   });
 

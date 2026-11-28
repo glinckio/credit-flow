@@ -81,6 +81,7 @@ Se a porta 5173 estiver ocupada por outro projeto, rode o web em outra porta e i
 | Comando                             | Descrição                                                               |
 | ----------------------------------- | ----------------------------------------------------------------------- |
 | `pnpm dev`                          | API + web + shared em modo watch                                        |
+| `pnpm dev:worker`                   | Worker separado (filas de IA e Agentic Operations, expurgo), sem HTTP   |
 | `pnpm lint`                         | ESLint em todo o monorepo                                               |
 | `pnpm format` / `pnpm format:check` | Prettier                                                                |
 | `pnpm typecheck`                    | `tsc --noEmit` em todos os pacotes                                      |

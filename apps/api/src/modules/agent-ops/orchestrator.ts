@@ -1,5 +1,6 @@
 import type Anthropic from '@anthropic-ai/sdk';
 import {
+  ACTIVE_AGENT_REQUEST_STATUSES,
   type AgentFindingCategory,
   type AgentFindingSeverity,
   type AgentReport,
@@ -9,7 +10,7 @@ import {
 } from '@creditflow/shared';
 import { Prisma, type PrismaClient } from '../../generated/prisma/client.js';
 import { type AgentRunResult, runToolAgent } from '../../common/ai/tool-agent.js';
-import { structuredCall } from '../ai-analysis/provider/anthropic-structured-call.js';
+import { structuredCall } from '../../common/ai/structured-call.js';
 import { RepositorySandbox } from '../../common/ai/repository-sandbox.js';
 import { AGENT_REGISTRY, agentByKey, systemPromptFor } from './agent-registry.js';
 import { buildTaskMessage } from './context.js';
@@ -57,15 +58,25 @@ export interface OrchestratorDeps {
   sourceDir: string;
   /** Per model request. */
   requestTimeoutMs: number;
+  /**
+   * Process shutdown (worker's onModuleDestroy): stops at the next checkpoint,
+   * aborts the in-flight model request and ends the request as FAILED/shutdown,
+   * keeping what was found. Never resumed (no automatic retry).
+   */
+  signal?: AbortSignal;
 }
 
-const ACTIVE = ['QUEUED', 'PLANNING', 'RUNNING', 'CONSOLIDATING'] as const;
+const ACTIVE = ACTIVE_AGENT_REQUEST_STATUSES;
 /** Kept for the consolidation call. */
 const reserveFor = (maxCost: number) => Math.min(0.05, maxCost * 0.15);
 /** Below this per-task budget a specialist cannot do useful work. */
 const MIN_TASK_BUDGET_USD = 0.002;
 
 class Interrupted extends Error {}
+
+/** Sent once when a specialist is about to run out of turns or budget (ADR-0013, Phase 2). */
+const WRAP_UP_REMINDER =
+  'Atenção: esta tarefa está perto do limite de turnos ou de orçamento. Registre AGORA, com submit_finding, os achados que já têm evidência e depois finalize com o resumo. Não comece novas leituras.';
 
 export async function orchestrate(deps: OrchestratorDeps, requestId: string): Promise<void> {
   const { db, client } = deps;
@@ -82,6 +93,9 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
         select: { cancelRequestedAt: true },
       })
     )?.cancelRequestedAt != null;
+  const shuttingDown = () => deps.signal?.aborted === true;
+  /** Admin cancellation or process shutdown: stop before the next model request. */
+  const stopRequested = async () => shuttingDown() || (await cancelRequested());
 
   /** Moves the request forward only while it is still active (an interrupted run is never revived). */
   const setStatus = async (
@@ -112,8 +126,9 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
   try {
     // ─────────────────────────────── plan ───────────────────────────────
     await setStatus(AgentRequestStatus.PLANNING);
-    if (await cancelRequested()) {
-      await finish(deps, requestId, 'CANCELLED', null, usage);
+    if (await stopRequested()) {
+      if (shuttingDown()) await finish(deps, requestId, 'FAILED', 'shutdown', usage);
+      else await finish(deps, requestId, 'CANCELLED', null, usage);
       return;
     }
 
@@ -122,6 +137,7 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
       model,
       effort: 'low',
       timeoutMs: deps.requestTimeoutMs,
+      signal: deps.signal,
       maxTokens: 4000,
       system: planSystemPrompt(AGENT_REGISTRY, req.maxTasks),
       content: [{ type: 'text', text: planUserMessage(req.prompt) }],
@@ -189,7 +205,7 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
           where: { id: task.id },
           data: { status, errorCode, finishedAt: new Date() },
         });
-      if (cancelled || (await cancelRequested())) {
+      if (cancelled || (await stopRequested())) {
         cancelled = true;
         await skip(AgentTaskStatus.CANCELLED, null);
         continue;
@@ -242,7 +258,9 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
           maxTokens: 8000,
           deadlineAt,
           requestTimeoutMs: deps.requestTimeoutMs,
-          shouldStop: cancelRequested,
+          shouldStop: stopRequested,
+          wrapUpReminder: WRAP_UP_REMINDER,
+          signal: deps.signal,
           onToolCall: async (call) => {
             toolSeq++;
             await db.agentToolCall.create({
@@ -321,7 +339,11 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
     let report: AgentReport | null = null;
     if (findings.length) {
       if (!cancelled) await setStatus(AgentRequestStatus.CONSOLIDATING);
-      if (cancelled) report = deterministicReport(findings, 'solicitação cancelada');
+      if (cancelled)
+        report = deterministicReport(
+          findings,
+          shuttingDown() ? 'API em desligamento' : 'solicitação cancelada',
+        );
       else if (Date.now() >= deadlineAt) report = deterministicReport(findings, 'prazo esgotado');
       else if (maxCost - usage.costUsd < Math.min(reserve, 0.005))
         report = deterministicReport(findings, 'orçamento esgotado');
@@ -330,6 +352,7 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
           model,
           effort: 'low',
           timeoutMs: deps.requestTimeoutMs,
+          signal: deps.signal,
           maxTokens: 6000,
           system: REPORT_SYSTEM_PROMPT,
           content: [{ type: 'text', text: reportUserMessage(findings) }],
@@ -358,7 +381,10 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
     const final = await db.agentTask.findMany({ where: { requestId } });
     let status: AgentRequestStatus;
     let errorCode: string | null = null;
-    if (cancelled || (await cancelRequested())) status = AgentRequestStatus.CANCELLED;
+    if (shuttingDown()) {
+      status = AgentRequestStatus.FAILED;
+      errorCode = 'shutdown';
+    } else if (cancelled || (await cancelRequested())) status = AgentRequestStatus.CANCELLED;
     else if (findings.length === 0) {
       status = AgentRequestStatus.FAILED;
       errorCode = final.every((t) => t.errorCode === 'provider-error' || t.errorCode === 'refused')

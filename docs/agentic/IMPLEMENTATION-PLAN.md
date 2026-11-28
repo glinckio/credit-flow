@@ -182,17 +182,20 @@ flowchart TB
   - Regressão: toda a suíte existente verde (typecheck, lint, unit, integração).
 - **Critério de conclusão:** todos os itens acima com testes verdes e evidência na seção 9. **Uma rodada real paga não é exigida para concluir** (exige autorização — D5); sem ela, a qualidade dos agentes reais fica "não medida".
 
-### Fase 2 — Runtime isolado e endurecimento 🟡
+### Fase 2 — Runtime isolado e endurecimento ✅
 
-- **Depende de:** Fase 1 concluída; decisão D1.
-- [ ] **Próxima atividade.** Entrypoint de worker em processo separado (`apps/api/src/worker.ts`, mesmo código, sem HTTP); API pode rodar com `AGENT_OPS_WORKER_POLL_MS=0`. O risco do `BuilderService.onModuleInit` (falhava execuções vivas ao iniciar) desapareceu com a remoção do builder.
+- **Depende de:** Fase 1 concluída. Itens que dependem de decisão (D1, D8) foram separados e não bloqueiam a conclusão.
+- [x] Processo de worker separado: `apps/api/src/worker.ts` (mesmo `AppModule`, sem servidor HTTP; `pnpm dev:worker`, `start:worker`). Implantação: API com `AI_WORKER_POLL_MS=0` e `AGENT_OPS_WORKER_POLL_MS=0`; worker com os padrões. Vários workers podem rodar juntos.
 - [x] Builder **removido** em vez de migrado (decisão do produto, 28/11/2026): módulo, CLI `/builder`, página (redireciona para `/admin/agentic`), permissão `builder.manage` e `BUILDER_MAX_*`. Fecha L2, L3, L4 e L6. Tabelas `builder_*` mantidas — remoção pendente (D7).
-- [ ] Lease com heartbeat no worker da análise de IA (L8); teto diário também para a análise de IA (L5).
+- [x] Lease com heartbeat compartilhado (`src/common/background.ts`) no worker da análise de IA (L8) e no do Agentic Ops.
+- [ ] ⏸️ (D8) Teto diário também para a análise de IA (L5) — muda o fluxo do analista (a análise automática deixaria de rodar ao atingir o teto); decisão de produto.
+- [x] Achados aprovados da 1ª análise real: **F1** expurgo de retenção independente do polling (`AI_RETENTION_PURGE_ENABLED`, padrão ligado); **F2** expurgo idempotente entre processos (reivindica com `purged_at IS NULL`, uma auditoria por execução); **F3** desligamento com `AbortSignal` até o modelo e espera limitada a 25 s nos dois workers (Agentic Ops termina como `FAILED/shutdown` mantendo achados); **F4** listas de status centralizadas em `@creditflow/shared` (teste confere o índice do banco), lease e timeout por chamada fixos por decisão (ADR-0013).
+- [x] Especialistas recebem aviso único quando restam ≤ 3 turnos ou orçamento para < 3 chamadas ("registre agora") — corrige a falha do agente de segurança na 1ª análise real (25 turnos lendo, nenhum achado). Prompts `*-v2` calibram severidade ao volume atual (piloto).
 - [ ] ⏸️ (D1) Trava técnica de dados para a IA do produto em produção (L7). L6 resolvido: builder removido; Agentic Ops nasce desligado em produção (`AGENT_OPS_ENABLED`).
 - [x] `CLAUDE.md`/`AGENTS.md` com as regras invariantes (L10) — feito em 28/11/2026.
 - [x] `RepositorySandbox` movido para `src/common/ai/repository-sandbox.ts` (só busca literal).
-- [ ] `structuredCall` movido para `src/common/ai` (hoje `agent-ops` importa de `ai-analysis/provider`).
-- **Aceite:** testes de dois workers concorrentes (sem dupla execução; lease renovado), suíte completa verde.
+- [x] `structuredCall` movido para `src/common/ai/structured-call.ts` (tipos reexportados pelo pipeline de crédito; impressão digital dos requests do eval inalterada — gate verde).
+- **Aceite:** ✅ duas instâncias Nest no mesmo banco disputando a fila executam a solicitação uma única vez; ✅ renovação do lease (teste do helper com relógio falso); ✅ expurgo paralelo audita uma vez; ✅ desligamento no meio da execução; ✅ suíte completa verde (seção 9).
 
 ### Fase 3 — Agentes com dados operacionais (somente agregados) ⬜
 
@@ -254,11 +257,12 @@ flowchart TB
 | D3  | Ambiente isolado para implementação (container local, CI efêmero, Managed Agents).                                                                                                                                                                                            | Usuário                     | Fase 6                                         |
 | D4  | Plataforma do agente implementador (loop próprio + ferramentas de edição vs. Agent SDK vs. Managed Agents).                                                                                                                                                                   | Arquitetura + usuário       | Fase 6                                         |
 | D5  | **Autorizar uma rodada real paga** de Agentic Operations para medir a qualidade dos especialistas (teto sugerido: US$ 0,50).                                                                                                                                                  | Usuário (custo)             | Medição de qualidade da Fase 1 (não a entrega) |
+| D8  | Teto diário de custo também para a análise de IA do crédito: ao atingir, a análise automática da 1ª revisão não rodaria e o reprocessar seria recusado. Hoje há só teto por execução.                                                                                         | Usuário (produto/custo)     | —                                              |
 | D7  | Remover as tabelas `builder_runs`/`builder_insights` (perde o histórico de insights; irreversível sem backup). Hoje ficam como histórico, sem código que as use.                                                                                                              | Usuário                     | —                                              |
 | D6  | Credenciais GitHub com escopo mínimo (só PR em rascunho).                                                                                                                                                                                                                     | Usuário                     | Fase 6                                         |
 | R1  | Qualidade dos achados do Haiku 5.5 em análise ampla pode ser rasa/repetitiva. Mitigação: objetivos focados por especialista, dedup, revisão humana; medir com D5.                                                                                                             | —                           | —                                              |
-| R2  | Worker ainda no processo da API na Fase 1 (heartbeat evita marcação indevida; isolamento real na Fase 2).                                                                                                                                                                     | —                           | —                                              |
-| R3  | `structuredCall` importado de `ai-analysis/provider` (fronteira de módulo); mover na Fase 2.                                                                                                                                                                                  | —                           | —                                              |
+| R2  | ~~Worker no processo da API~~ — resolvido na Fase 2 (processo separado opcional; padrão continua em processo para não mudar o `pnpm dev`).                                                                                                                                    | —                           | —                                              |
+| R3  | ~~`structuredCall` em `ai-analysis/provider`~~ — movido para `src/common/ai` na Fase 2.                                                                                                                                                                                       | —                           | —                                              |
 
 ---
 
@@ -318,3 +322,26 @@ Pedido do produto: o Agentic Operations substitui os "Insights do Builder".
 - Renomeado: `BUILDER_SOURCE_DIR` → `AGENT_OPS_SOURCE_DIR` (alias antigo aceito).
 - `/admin/insights` redireciona para `/admin/agentic`.
 - **Mantido:** tabelas e enums `builder_*` no banco (histórico, sem código usando); paridade de enums testada como legado. Remoção = decisão D7.
+
+### 28/11/2026 — Fase 2 (runtime isolado e endurecimento) ✅
+
+**Evidência da 1ª análise real** (`117d5ac5…`, autorizada pelo usuário pela tela, US$ 0,072, 4 min, PARTIAL): 9 achados conferidos no código e reais; o especialista de segurança estourou 25 turnos sem registrar nada; severidade de desempenho exagerada para o volume do piloto. Achados F1–F4 tratados nesta fase; F5–F9 sugeridos para adiar.
+
+**Entregue:** worker em processo separado; heartbeat compartilhado nos dois workers; desligamento limitado com `AbortSignal`; expurgo independente e idempotente; status centralizados; `structuredCall` e `RepositorySandbox` em `src/common/ai`; aviso de fim de turnos/orçamento; prompts `v2`.
+
+**Smoke:** `node dist/worker.js` contra o banco de dev (filas vazias, sem chamada paga) sobe sem nenhuma rota HTTP e registra `{"aiAnalysisQueue":true,"agentOpsQueue":true,"retentionPurge":true}`.
+
+**Testes:** ver tabela abaixo.
+
+| Comando                 | Fase 1               | Fase 2                                 |
+| ----------------------- | -------------------- | -------------------------------------- |
+| `pnpm typecheck`        | ✅                   | ✅                                     |
+| `pnpm lint`             | ✅                   | ✅                                     |
+| `pnpm test`             | ✅ 515               | ✅ 515 (shared 286 · api 146 · web 83) |
+| `pnpm test:integration` | ✅ 143               | ✅ 145 (12 arquivos)                   |
+| `pnpm build`            | ✅                   | ✅                                     |
+| `pnpm format:check`     | ✅ (após formatação) | ✅                                     |
+
+Os totais da Fase 2 já descontam os testes removidos com o builder. Novos: helper de heartbeat/espera limitada, sinal de abortar e aviso de fim de turnos no loop, sandbox em `common/ai`, flag do expurgo; integração: expurgo paralelo, índice ↔ lista de status, duas instâncias disputando a fila, desligamento no meio da execução.
+
+**Próxima fase (3):** ferramentas read-only com dados agregados (métricas de IA, feedback, decisões anteriores dos achados — incluindo aprovadas e adiadas no contexto, para os agentes não repetirem), classificação de dados por ferramenta e deduplicação. Não depende de decisão do usuário.

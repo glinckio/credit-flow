@@ -6,15 +6,23 @@ import {
   type OnModuleDestroy,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { CLAIMED_AGENT_REQUEST_STATUSES } from '@creditflow/shared';
+import { SHUTDOWN_GRACE_MS, settlesWithin, startLeaseHeartbeat } from '../../common/background.js';
 import type { Env } from '../../config/env.js';
 import { PrismaService } from '../../infra/prisma/prisma.service.js';
 import { AGENT_OPS_CLIENT, type AgentOpsClient, AgentOpsSettings } from './agent-ops.settings.js';
 import { finish, orchestrate } from './orchestrator.js';
 
+/**
+ * Fixed by design (ADR-0013), not configuration: the lease only detects a dead
+ * worker (renewed every third of it while alive), and the per-request timeout
+ * bounds one model call; the request-level limits are the AGENT_OPS_* variables.
+ */
 /** A request whose lease is not renewed for this long is considered interrupted. */
 export const AGENT_OPS_LEASE_MS = 60_000;
 const HEARTBEAT_MS = AGENT_OPS_LEASE_MS / 3;
 const PER_REQUEST_TIMEOUT_MS = 120_000;
+const CLAIMED = [...CLAIMED_AGENT_REQUEST_STATUSES];
 
 /**
  * Agent Runtime (ADR-0013): runs Agentic Operations requests OUTSIDE the HTTP
@@ -23,8 +31,9 @@ const PER_REQUEST_TIMEOUT_MS = 120_000;
  * worker never takes it and a dead worker's request is detected and failed
  * (`interrupted`), never resumed (no automatic retry, like ADR-0011).
  *
- * Phase 1: hosted in the API process (poll interval AGENT_OPS_WORKER_POLL_MS,
- * 0 = off). Phase 2 adds a separate worker process with the same code.
+ * Runs in the API process or in the separate worker process (src/worker.ts),
+ * per AGENT_OPS_WORKER_POLL_MS (0 = off). On shutdown it aborts the current
+ * request (FAILED/shutdown, findings kept) and waits at most SHUTDOWN_GRACE_MS.
  */
 @Injectable()
 export class AgentOpsWorker implements OnApplicationBootstrap, OnModuleDestroy {
@@ -32,6 +41,7 @@ export class AgentOpsWorker implements OnApplicationBootstrap, OnModuleDestroy {
   private timer: NodeJS.Timeout | null = null;
   private current: Promise<unknown> = Promise.resolve();
   private stopped = false;
+  private readonly shutdown = new AbortController();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -48,7 +58,9 @@ export class AgentOpsWorker implements OnApplicationBootstrap, OnModuleDestroy {
   async onModuleDestroy(): Promise<void> {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
-    await this.current.catch(() => undefined);
+    this.shutdown.abort();
+    if (!(await settlesWithin(this.current, SHUTDOWN_GRACE_MS)))
+      this.logger.warn('Agent ops request still running at shutdown; its lease will expire');
   }
 
   private schedule(pollMs: number): void {
@@ -72,6 +84,7 @@ export class AgentOpsWorker implements OnApplicationBootstrap, OnModuleDestroy {
    * drive the worker deterministically.
    */
   async runOnce(): Promise<string | null> {
+    if (this.shutdown.signal.aborted) return null;
     await this.failInterrupted();
     if (!this.client || !this.settings.view().available) return null;
     const claimed = await this.prisma.$queryRaw<{ id: string }[]>`
@@ -89,15 +102,15 @@ export class AgentOpsWorker implements OnApplicationBootstrap, OnModuleDestroy {
     const requestId = claimed[0]?.id;
     if (!requestId) return null;
 
-    const heartbeat = setInterval(() => {
-      void this.prisma.$executeRaw`
-        UPDATE "agent_requests"
-           SET "lease_expires_at" = now() + (${AGENT_OPS_LEASE_MS}::int * interval '1 millisecond')
-         WHERE "id" = ${requestId}::uuid
-           AND "status" IN ('PLANNING', 'RUNNING', 'CONSOLIDATING')`.catch((err: unknown) =>
-        this.logger.warn({ err, requestId }, 'Agent ops heartbeat failed'),
-      );
-    }, HEARTBEAT_MS);
+    const stopHeartbeat = startLeaseHeartbeat({
+      intervalMs: HEARTBEAT_MS,
+      renew: () =>
+        this.prisma.agentRequest.updateMany({
+          where: { id: requestId, status: { in: CLAIMED } },
+          data: { leaseExpiresAt: new Date(Date.now() + AGENT_OPS_LEASE_MS) },
+        }),
+      onError: (err) => this.logger.warn({ err, requestId }, 'Agent ops heartbeat failed'),
+    });
     try {
       await orchestrate(
         {
@@ -105,6 +118,7 @@ export class AgentOpsWorker implements OnApplicationBootstrap, OnModuleDestroy {
           client: this.client,
           sourceDir: this.settings.sourceDir(),
           requestTimeoutMs: PER_REQUEST_TIMEOUT_MS,
+          signal: this.shutdown.signal,
         },
         requestId,
       );
@@ -117,7 +131,7 @@ export class AgentOpsWorker implements OnApplicationBootstrap, OnModuleDestroy {
         costUsd: Number(req?.costUsd ?? 0),
       });
     } finally {
-      clearInterval(heartbeat);
+      stopHeartbeat();
     }
     return requestId;
   }
@@ -126,7 +140,7 @@ export class AgentOpsWorker implements OnApplicationBootstrap, OnModuleDestroy {
   async failInterrupted(): Promise<number> {
     const stale = await this.prisma.agentRequest.findMany({
       where: {
-        status: { in: ['PLANNING', 'RUNNING', 'CONSOLIDATING'] },
+        status: { in: CLAIMED },
         leaseExpiresAt: { lt: new Date() },
       },
       select: { id: true, inputTokens: true, outputTokens: true, costUsd: true },

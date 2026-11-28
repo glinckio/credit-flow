@@ -68,6 +68,17 @@ export interface AgentRunOptions {
   deadlineAt?: number;
   /** Overrides the client's per-request timeout (capped by the remaining time to deadlineAt). */
   requestTimeoutMs?: number;
+  /**
+   * Aborts the in-flight model request and stops the loop with 'cancelled'
+   * (e.g. process shutdown). Only sent to the client when given.
+   */
+  signal?: AbortSignal;
+  /**
+   * Sent once, with the tool results, when the next turns are about to run out
+   * (at most 3 turns left, or budget for fewer than 3 requests of the current
+   * size), so the agent records what it has before the loop stops.
+   */
+  wrapUpReminder?: string;
 }
 
 const MAX_TOOL_OUTPUT = 20_000;
@@ -115,11 +126,13 @@ export async function runToolAgent(o: AgentRunOptions): Promise<AgentRunResult> 
   // Cost of the previous request: the next one is at least as large (the history only grows),
   // so the loop stops BEFORE a request that would cross the limit.
   let lastRequestCost = 0;
+  let reminded = false;
   while (true) {
     if (result.turns >= o.maxTurns) return { ...result, stop: 'max_turns' };
     if (result.costUsd + lastRequestCost > o.maxCostUsd) return { ...result, stop: 'budget' };
     if (o.deadlineAt !== undefined && Date.now() >= o.deadlineAt)
       return { ...result, stop: 'timeout' };
+    if (o.signal?.aborted) return { ...result, stop: 'cancelled' };
     if (o.shouldStop && (await o.shouldStop())) return { ...result, stop: 'cancelled' };
     result.turns++;
 
@@ -142,9 +155,15 @@ export async function runToolAgent(o: AgentRunOptions): Promise<AgentRunResult> 
           output_config: { effort: o.effort ?? 'low' },
           messages,
         },
-        timeout === undefined ? undefined : { timeout },
+        timeout === undefined && !o.signal
+          ? undefined
+          : {
+              ...(timeout === undefined ? {} : { timeout }),
+              ...(o.signal ? { signal: o.signal } : {}),
+            },
       );
     } catch (err) {
+      if (o.signal?.aborted) return { ...result, stop: 'cancelled' };
       const status = err instanceof Anthropic.APIError ? ` ${err.status ?? ''}` : '';
       const name = err instanceof Error ? err.constructor.name : 'unknown';
       return { ...result, stop: 'error', error: `${name}${status}` };
@@ -202,6 +221,18 @@ export async function runToolAgent(o: AgentRunOptions): Promise<AgentRunResult> 
         ...(ok ? {} : { is_error: true }),
       });
     }
-    messages.push({ role: 'user', content: results });
+    const turnsLeft = o.maxTurns - result.turns;
+    const budgetLeft = o.maxCostUsd - result.costUsd;
+    if (
+      o.wrapUpReminder &&
+      !reminded &&
+      (turnsLeft <= 3 || (lastRequestCost > 0 && budgetLeft < 3 * lastRequestCost))
+    ) {
+      reminded = true;
+      messages.push({
+        role: 'user',
+        content: [...results, { type: 'text', text: o.wrapUpReminder }],
+      });
+    } else messages.push({ role: 'user', content: results });
   }
 }
