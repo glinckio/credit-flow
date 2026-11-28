@@ -144,7 +144,7 @@ flowchart TB
 ## 4. Estratégia de migração
 
 1. **Aditiva.** Novo módulo `agent-ops`, novas tabelas, novas rotas, nova permissão, nova área web. Nada existente é alterado na Fase 1, exceto extensões compatíveis em `runToolAgent` (parâmetros opcionais) e acréscimos à matriz de permissões do admin.
-2. **Builder continua funcionando** como está. Na Fase 2 ele é migrado para o runtime novo (vira o agente `product-insights` do registro) e a página antiga redireciona — só depois de paridade testada.
+2. **Builder removido (28/11/2026, a pedido do produto):** o Agentic Operations cobre o mesmo uso com orquestração, trace e decisão humana. A página `/admin/insights` redireciona para `/admin/agentic`; tabelas `builder_*` mantidas como histórico.
 3. **Agentes por papel** continuam como ferramenta de CLI; na Fase 3 seus relatórios viram contexto (somente leitura) para os agentes.
 4. **Desligável:** `AGENT_OPS_ENABLED=false` remove o worker e faz as rotas de execução responderem 503; leitura do histórico continua.
 
@@ -185,13 +185,14 @@ flowchart TB
 ### Fase 2 — Runtime isolado e endurecimento 🟡
 
 - **Depende de:** Fase 1 concluída; decisão D1.
-- [ ] **Próxima atividade.** Entrypoint de worker em processo separado (`apps/api/src/worker.ts`, mesmo código, sem HTTP); API pode rodar com `AGENT_OPS_WORKER_POLL_MS=0`. Cuidado verificado: `BuilderService.onModuleInit` marca como falhas todas as execuções WEB ativas — um segundo processo com o `AppModule` inteiro mataria execuções vivas da API; o worker precisa de um módulo próprio (sem `BuilderModule`) ou o builder precisa migrar antes.
-- [ ] Migrar o builder para o runtime/registro (agente `product-insights`), com busca literal (fecha L4) e trace; página antiga redireciona para Agentic Operations.
-- [ ] Lease com heartbeat no worker da análise de IA (L8); teto diário também para análise de IA e builder (L5).
-- [ ] ⏸️ (D1) Builder desligado em produção por padrão (L6) e trava técnica de dados (L7). Agentic Ops já nasce desligado em produção (`AGENT_OPS_ENABLED`).
+- [ ] **Próxima atividade.** Entrypoint de worker em processo separado (`apps/api/src/worker.ts`, mesmo código, sem HTTP); API pode rodar com `AGENT_OPS_WORKER_POLL_MS=0`. O risco do `BuilderService.onModuleInit` (falhava execuções vivas ao iniciar) desapareceu com a remoção do builder.
+- [x] Builder **removido** em vez de migrado (decisão do produto, 28/11/2026): módulo, CLI `/builder`, página (redireciona para `/admin/agentic`), permissão `builder.manage` e `BUILDER_MAX_*`. Fecha L2, L3, L4 e L6. Tabelas `builder_*` mantidas — remoção pendente (D7).
+- [ ] Lease com heartbeat no worker da análise de IA (L8); teto diário também para a análise de IA (L5).
+- [ ] ⏸️ (D1) Trava técnica de dados para a IA do produto em produção (L7). L6 resolvido: builder removido; Agentic Ops nasce desligado em produção (`AGENT_OPS_ENABLED`).
 - [x] `CLAUDE.md`/`AGENTS.md` com as regras invariantes (L10) — feito em 28/11/2026.
-- [ ] `structuredCall` e `RepositorySandbox` movidos para `src/common/ai` (hoje `agent-ops` importa de `ai-analysis/provider` e de `builder/builder-agent`).
-- **Aceite:** testes de dois workers concorrentes (sem dupla execução; lease renovado), builder com paridade de comportamento, suíte completa verde.
+- [x] `RepositorySandbox` movido para `src/common/ai/repository-sandbox.ts` (só busca literal).
+- [ ] `structuredCall` movido para `src/common/ai` (hoje `agent-ops` importa de `ai-analysis/provider`).
+- **Aceite:** testes de dois workers concorrentes (sem dupla execução; lease renovado), suíte completa verde.
 
 ### Fase 3 — Agentes com dados operacionais (somente agregados) ⬜
 
@@ -253,6 +254,7 @@ flowchart TB
 | D3  | Ambiente isolado para implementação (container local, CI efêmero, Managed Agents).                                                                                                                                                                                            | Usuário                     | Fase 6                                         |
 | D4  | Plataforma do agente implementador (loop próprio + ferramentas de edição vs. Agent SDK vs. Managed Agents).                                                                                                                                                                   | Arquitetura + usuário       | Fase 6                                         |
 | D5  | **Autorizar uma rodada real paga** de Agentic Operations para medir a qualidade dos especialistas (teto sugerido: US$ 0,50).                                                                                                                                                  | Usuário (custo)             | Medição de qualidade da Fase 1 (não a entrega) |
+| D7  | Remover as tabelas `builder_runs`/`builder_insights` (perde o histórico de insights; irreversível sem backup). Hoje ficam como histórico, sem código que as use.                                                                                                              | Usuário                     | —                                              |
 | D6  | Credenciais GitHub com escopo mínimo (só PR em rascunho).                                                                                                                                                                                                                     | Usuário                     | Fase 6                                         |
 | R1  | Qualidade dos achados do Haiku 5.5 em análise ampla pode ser rasa/repetitiva. Mitigação: objetivos focados por especialista, dedup, revisão humana; medir com D5.                                                                                                             | —                           | —                                              |
 | R2  | Worker ainda no processo da API na Fase 1 (heartbeat evita marcação indevida; isolamento real na Fase 2).                                                                                                                                                                     | —                           | —                                              |
@@ -305,4 +307,14 @@ Novos testes: shared (filtro de CPF/CNPJ/e-mail/números; matriz de permissões)
 
 **Não verificado:** qualidade real dos especialistas (nenhuma rodada paga foi feita — decisão D5); navegação visual autenticada no navegador (telas cobertas por testes de componente).
 
-**Riscos para a Fase 2:** worker separado não pode carregar o `BuilderModule` (ver item acima); o heartbeat do worker de IA mexe no pipeline do ADR-0011 e precisa de teste de dois workers; migrar o builder muda uma tela existente (paridade e redirecionamento).
+**Riscos para a Fase 2:** (o risco do `BuilderModule` no worker separado deixou de existir com a remoção do builder); o heartbeat do worker de IA mexe no pipeline do ADR-0011 e precisa de teste de dois workers; migrar o builder muda uma tela existente (paridade e redirecionamento).
+
+### 28/11/2026 — Remoção do builder (Fase 2, parcial)
+
+Pedido do produto: o Agentic Operations substitui os "Insights do Builder".
+
+- Removidos: `apps/api/src/modules/builder/`, `apps/api/agents/run-builder.ts` e o script `builder:run`, `.claude/commands/builder.md`, `apps/web/src/features/builder/`, `packages/shared/src/builder.ts`, permissão `builder.manage`, variáveis `BUILDER_MAX_COST_USD`/`BUILDER_MAX_TURNS`.
+- Movido: `RepositorySandbox` → `apps/api/src/common/ai/repository-sandbox.ts` (sem a busca por regex).
+- Renomeado: `BUILDER_SOURCE_DIR` → `AGENT_OPS_SOURCE_DIR` (alias antigo aceito).
+- `/admin/insights` redireciona para `/admin/agentic`.
+- **Mantido:** tabelas e enums `builder_*` no banco (histórico, sem código usando); paridade de enums testada como legado. Remoção = decisão D7.

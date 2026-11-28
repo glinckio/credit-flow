@@ -48,10 +48,10 @@ const finding = (over: Record<string, unknown> = {}) => ({
   description:
     'A ferramenta search_code compila o padrão recebido do modelo e o executa sobre todo o repositório.',
   evidence:
-    'apps/api/src/modules/builder/builder-agent.ts usa new RegExp(pattern) no método search.',
+    'apps/api/src/common/ai/repository-sandbox.ts usa new RegExp(pattern) no método search.',
   recommendation:
     'Trocar por busca literal, como a ferramenta search_text do Agentic Operations, ou motor linear.',
-  files: ['apps/api/src/modules/builder/builder-agent.ts', '.env'],
+  files: ['apps/api/src/common/ai/repository-sandbox.ts', '.env'],
   ...over,
 });
 
@@ -201,7 +201,7 @@ describe('agentic operations (integration)', () => {
       severity: 'HIGH',
       agentKey: 'security',
       decision: 'PENDING',
-      files: ['apps/api/src/modules/builder/builder-agent.ts'], // .env never visible
+      files: ['apps/api/src/common/ai/repository-sandbox.ts'], // .env never visible
     });
     expect(f2).toMatchObject({ ref: 'F2', severity: 'LOW' });
 

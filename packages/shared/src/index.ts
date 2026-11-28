@@ -6,5 +6,4 @@ export * from './customer-rules.js';
 export * from './application-state-machine.js';
 export * from './indicators.js';
 export * from './ai/index.js';
-export * from './builder.js';
 export * from './agent-ops.js';

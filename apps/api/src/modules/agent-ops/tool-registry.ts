@@ -5,7 +5,7 @@ import {
   type AgentToolView,
 } from '@creditflow/shared';
 import type { AgentTool } from '../../common/ai/tool-agent.js';
-import type { RepositorySandbox } from '../builder/builder-agent.js';
+import type { RepositorySandbox } from '../../common/ai/repository-sandbox.js';
 
 /**
  * Tool Registry (ADR-0013). Every tool an agent may receive is declared here,

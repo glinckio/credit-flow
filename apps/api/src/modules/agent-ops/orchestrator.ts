@@ -10,7 +10,7 @@ import {
 import { Prisma, type PrismaClient } from '../../generated/prisma/client.js';
 import { type AgentRunResult, runToolAgent } from '../../common/ai/tool-agent.js';
 import { structuredCall } from '../ai-analysis/provider/anthropic-structured-call.js';
-import { RepositorySandbox } from '../builder/builder-agent.js';
+import { RepositorySandbox } from '../../common/ai/repository-sandbox.js';
 import { AGENT_REGISTRY, agentByKey, systemPromptFor } from './agent-registry.js';
 import { buildTaskMessage } from './context.js';
 import {

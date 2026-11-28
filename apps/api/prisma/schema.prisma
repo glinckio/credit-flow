@@ -106,7 +106,8 @@ enum FindingFeedbackVerdict {
   INCORRECT
 }
 
-// Builder (ADR-0012). Mirrors BUILDER_SHARED_ENUMS in @creditflow/shared.
+// Builder (ADR-0012) — LEGACY: the builder was removed (replaced by Agentic
+// Operations, ADR-0013). Tables kept read-only for history until dropped.
 
 enum BuilderRunStatus {
   QUEUED
@@ -505,7 +506,7 @@ model AiDocumentExtraction {
   @@map("ai_document_extractions")
 }
 
-// ──────────────────────────── Builder (ADR-0012) ────────────────────────────
+// ──────────────── Builder (ADR-0012) — LEGACY, no code uses it ────────────────
 
 /// One run of the builder agent: reads the source code (read-only) and records insights.
 model BuilderRun {

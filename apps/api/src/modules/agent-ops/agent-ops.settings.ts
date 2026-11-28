@@ -33,9 +33,9 @@ export class AgentOpsSettings {
     @Inject(AGENT_OPS_CLIENT) private readonly client: AgentOpsClient,
   ) {}
 
-  /** Same source as the builder (BUILDER_SOURCE_DIR, default: this repository). */
+  /** AGENT_OPS_SOURCE_DIR (alias BUILDER_SOURCE_DIR); default: this repository. */
   sourceDir(): string {
-    const dir = this.config.get('BUILDER_SOURCE_DIR', { infer: true });
+    const dir = this.config.get('AGENT_OPS_SOURCE_DIR', { infer: true });
     return dir ? (isAbsolute(dir) ? resolve(dir) : resolve(REPO_ROOT, dir)) : REPO_ROOT;
   }
 
@@ -45,7 +45,7 @@ export class AgentOpsSettings {
       : !this.client
         ? 'Defina ANTHROPIC_API_KEY no ambiente da API.'
         : !existsSync(join(this.sourceDir(), 'package.json'))
-          ? 'O código-fonte do projeto não está disponível neste servidor (BUILDER_SOURCE_DIR).'
+          ? 'O código-fonte do projeto não está disponível neste servidor (AGENT_OPS_SOURCE_DIR).'
           : null;
     return { available: reason === null, reason };
   }

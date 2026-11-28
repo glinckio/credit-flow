@@ -2,9 +2,9 @@ import Anthropic from '@anthropic-ai/sdk';
 import { requestCostUsd } from '@creditflow/shared';
 
 /**
- * Minimal agent loop over the Messages API with tools WE define (ADR-0012).
- * Used by the role agents that exercise the product (agents/) and by the
- * builder agent. No built-in tools, no shell, no file writes: an agent can
+ * Minimal agent loop over the Messages API with tools WE define (ADR-0012,
+ * ADR-0013). Used by the role agents that exercise the product (agents/) and
+ * by the Agentic Operations specialists. No built-in tools, no shell, no file writes: an agent can
  * only do what its tools allow. Hard limits on turns and on estimated cost.
  */
 

@@ -29,5 +29,6 @@ O ADR-0011 mantém a decisão de crédito e a análise de documentos num workflo
 - O admin opera tudo pela web: pede, acompanha (status, trace, custo), cancela e decide.
 - Custo previsível e limitado; uma solicitação por vez.
 - Qualidade dos achados depende do modelo (Haiku 5.5) e ainda **não foi medida com uma rodada real** (exige autorização de custo); os testes usam cliente roteirizado.
-- Na Fase 1 o worker ainda roda no processo da API (com heartbeat); processo separado e migração do builder para o registro ficam para a Fase 2.
-- `structuredCall` e `RepositorySandbox` são importados de `ai-analysis` e `builder`; serão movidos para `src/common/ai` na Fase 2.
+- Na Fase 1 o worker ainda roda no processo da API (com heartbeat); processo separado fica para a Fase 2.
+- **Builder removido (28/11/2026):** o Agentic Operations o substitui (insights → achados com decisão humana). `RepositorySandbox` foi para `src/common/ai/repository-sandbox.ts`, só com busca literal (a busca por regex do modelo deixou de existir). `BUILDER_SOURCE_DIR` virou `AGENT_OPS_SOURCE_DIR` (o nome antigo ainda é aceito). Tabelas `builder_*` mantidas como histórico até decisão de remoção.
+- `structuredCall` ainda é importado de `ai-analysis/provider`; será movido para `src/common/ai` na Fase 2.

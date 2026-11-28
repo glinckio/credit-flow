@@ -47,17 +47,17 @@ export interface Env {
   AI_RETENTION_DAYS: number;
   /** Cost/abuse guard: a run over more documents fails without calling the model. */
   AI_MAX_DOCUMENTS_PER_RUN: number;
-  /** Builder (ADR-0012): repository the agent reads; empty = this repository. */
-  BUILDER_SOURCE_DIR: string | null;
-  /** The builder stops before a request once its estimated cost reaches this. */
-  BUILDER_MAX_COST_USD: number;
-  BUILDER_MAX_TURNS: number;
   /**
    * Agentic Operations (ADR-0013). Default: on outside production, off in
    * production unless explicitly enabled (source code is sent to the provider).
-   * Also requires ANTHROPIC_API_KEY and the source code (BUILDER_SOURCE_DIR).
+   * Also requires ANTHROPIC_API_KEY and the source code (AGENT_OPS_SOURCE_DIR).
    */
   AGENT_OPS_ENABLED: boolean;
+  /**
+   * Source tree the agents read, absolute or relative to the repository root;
+   * null = this repository. BUILDER_SOURCE_DIR is still accepted (removed builder).
+   */
+  AGENT_OPS_SOURCE_DIR: string | null;
   /** Ceiling per request (estimated US$); the orchestrator stops before crossing it. */
   AGENT_OPS_MAX_COST_USD: number;
   /** Global ceiling per UTC day across all requests; new requests are refused once reached. */
@@ -184,14 +184,8 @@ export function validateEnv(raw: Record<string, unknown>): Env {
   const aiMaxDocuments = intIn('AI_MAX_DOCUMENTS_PER_RUN', 15, 1, 30);
   const aiRequestTimeoutMs = intIn('AI_REQUEST_TIMEOUT_MS', 60_000, 5_000, 600_000);
   const aiMaxPages = intIn('AI_MAX_PAGES_PER_DOCUMENT', 10, 1, 100);
-  const builderSourceDir = String(raw.BUILDER_SOURCE_DIR ?? '').trim() || null;
-  const builderCostRaw = raw.BUILDER_MAX_COST_USD;
-  const builderMaxCost =
-    builderCostRaw === undefined || builderCostRaw === '' ? 0.3 : Number(builderCostRaw);
-  if (!Number.isFinite(builderMaxCost) || builderMaxCost <= 0 || builderMaxCost > 5) {
-    errors.push('BUILDER_MAX_COST_USD must be a number greater than 0 and at most 5');
-  }
-  const builderMaxTurns = intIn('BUILDER_MAX_TURNS', 40, 5, 150);
+  const agentOpsSourceDir =
+    String(raw.AGENT_OPS_SOURCE_DIR ?? raw.BUILDER_SOURCE_DIR ?? '').trim() || null;
   const agentOpsEnabled = parseBool(raw.AGENT_OPS_ENABLED, nodeEnv !== 'production');
   if (agentOpsEnabled === undefined) errors.push('AGENT_OPS_ENABLED must be true or false');
   const usdIn = (name: string, fallback: number, max: number): number => {
@@ -243,10 +237,8 @@ export function validateEnv(raw: Record<string, unknown>): Env {
     AI_LEASE_MS: aiLeaseMs,
     AI_RETENTION_DAYS: aiRetentionDays,
     AI_MAX_DOCUMENTS_PER_RUN: aiMaxDocuments,
-    BUILDER_SOURCE_DIR: builderSourceDir,
-    BUILDER_MAX_COST_USD: builderMaxCost,
-    BUILDER_MAX_TURNS: builderMaxTurns,
     AGENT_OPS_ENABLED: agentOpsEnabled as boolean,
+    AGENT_OPS_SOURCE_DIR: agentOpsSourceDir,
     AGENT_OPS_MAX_COST_USD: agentOpsMaxCost,
     AGENT_OPS_DAILY_BUDGET_USD: agentOpsDailyBudget,
     AGENT_OPS_MAX_TASKS: agentOpsMaxTasks,

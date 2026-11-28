@@ -1,5 +1,5 @@
 import { Permission } from '@creditflow/shared';
-import type { RouteObject } from 'react-router';
+import { Navigate, type RouteObject } from 'react-router';
 import { FullPageSpinner } from '@/components/ui/spinner';
 import { AppLayout } from './AppLayout';
 import { CHANGE_PASSWORD_PATH, RequireAuth, RequirePermission } from './guards';
@@ -15,8 +15,6 @@ const lazy = {
     import('@/features/dashboard/DashboardPage').then((m) => ({ Component: m.DashboardPage })),
   users: () => import('@/features/admin-users/UsersPage').then((m) => ({ Component: m.UsersPage })),
   audit: () => import('@/features/audit/AuditPage').then((m) => ({ Component: m.AuditPage })),
-  insights: () =>
-    import('@/features/builder/InsightsPage').then((m) => ({ Component: m.InsightsPage })),
   agenticOps: () =>
     import('@/features/agent-ops/AgenticOpsPage').then((m) => ({ Component: m.AgenticOpsPage })),
   agentRequest: () =>
@@ -133,11 +131,8 @@ export const routes: RouteObject[] = [
             element: <RequirePermission permission={Permission.AI_ANALYSIS_METRICS} />,
             children: [{ index: true, lazy: lazy.aiMetrics }],
           },
-          {
-            path: '/admin/insights',
-            element: <RequirePermission permission={Permission.BUILDER_MANAGE} />,
-            children: [{ index: true, lazy: lazy.insights }],
-          },
+          // The builder insights page was replaced by Agentic Operations (ADR-0013).
+          { path: '/admin/insights', element: <Navigate to="/admin/agentic" replace /> },
           {
             path: '/admin/agentic',
             element: <RequirePermission permission={Permission.AGENT_OPS_READ} />,

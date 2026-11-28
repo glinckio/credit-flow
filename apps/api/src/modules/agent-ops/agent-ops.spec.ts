@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { RepositorySandbox } from '../builder/builder-agent.js';
+import { RepositorySandbox } from '../../common/ai/repository-sandbox.js';
 import { AGENT_REGISTRY, systemPromptFor } from './agent-registry.js';
 import { buildTaskMessage } from './context.js';
 import {

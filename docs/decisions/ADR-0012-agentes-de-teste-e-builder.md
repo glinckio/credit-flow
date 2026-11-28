@@ -1,6 +1,6 @@
 # ADR-0012 — Agentes por papel para testar fluxos e agente "builder" de melhorias
 
-- **Status:** Aceito
+- **Status:** Aceito; **a parte do builder foi substituída pelo [ADR-0013](ADR-0013-agentic-operations.md) em 28/11/2026** (módulo, página `/admin/insights`, comando `/builder` e permissão `builder.manage` removidos; as tabelas `builder_*` ficaram só como histórico). Os agentes por papel continuam valendo.
 - **Data:** 27/11/2026
 - **Relacionado:** [ADR-0011](ADR-0011-ia-apoio-ao-analista.md) (IA do produto), [ADR-0010](ADR-0010-testes-e2e.md) (E2E)
 

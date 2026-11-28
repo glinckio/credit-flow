@@ -26,10 +26,8 @@ describe('validateEnv', () => {
       AI_LEASE_MS: 300_000,
       AI_RETENTION_DAYS: 90,
       AI_MAX_DOCUMENTS_PER_RUN: 15,
-      BUILDER_SOURCE_DIR: null,
-      BUILDER_MAX_COST_USD: 0.3,
-      BUILDER_MAX_TURNS: 40,
       AGENT_OPS_ENABLED: true,
+      AGENT_OPS_SOURCE_DIR: null,
       AGENT_OPS_MAX_COST_USD: 0.5,
       AGENT_OPS_DAILY_BUDGET_USD: 2,
       AGENT_OPS_MAX_TASKS: 4,
@@ -46,6 +44,14 @@ describe('validateEnv', () => {
         .AGENT_OPS_ENABLED,
     ).toBe(true);
     expect(validateEnv({ DATABASE_URL: DB, NODE_ENV: 'test' }).AGENT_OPS_WORKER_POLL_MS).toBe(0);
+    // The removed builder's variable is still honoured as an alias.
+    expect(validateEnv({ DATABASE_URL: DB, BUILDER_SOURCE_DIR: '../x' }).AGENT_OPS_SOURCE_DIR).toBe(
+      '../x',
+    );
+    expect(
+      validateEnv({ DATABASE_URL: DB, AGENT_OPS_SOURCE_DIR: 'a', BUILDER_SOURCE_DIR: 'b' })
+        .AGENT_OPS_SOURCE_DIR,
+    ).toBe('a');
     expect(() => validateEnv({ DATABASE_URL: DB, AGENT_OPS_MAX_COST_USD: '6' })).toThrow(
       /AGENT_OPS_MAX_COST_USD/,
     );
