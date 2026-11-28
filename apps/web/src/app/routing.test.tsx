@@ -42,6 +42,7 @@ describe('route guards and navigation', () => {
         'Auditoria',
         'Métricas da IA',
         'Insights do Builder',
+        'Agentic Operations',
       ],
     ],
     ['ANALYST', ['Dashboard', 'Clientes', 'Solicitações']],

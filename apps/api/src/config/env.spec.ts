@@ -29,7 +29,39 @@ describe('validateEnv', () => {
       BUILDER_SOURCE_DIR: null,
       BUILDER_MAX_COST_USD: 0.3,
       BUILDER_MAX_TURNS: 40,
+      AGENT_OPS_ENABLED: true,
+      AGENT_OPS_MAX_COST_USD: 0.5,
+      AGENT_OPS_DAILY_BUDGET_USD: 2,
+      AGENT_OPS_MAX_TASKS: 4,
+      AGENT_OPS_MAX_TURNS_PER_TASK: 25,
+      AGENT_OPS_TIMEOUT_MS: 900_000,
+      AGENT_OPS_WORKER_POLL_MS: 2000,
     });
+  });
+
+  it('keeps Agentic Operations off in production unless enabled, and bounds its limits', () => {
+    expect(validateEnv({ DATABASE_URL: DB, NODE_ENV: 'production' }).AGENT_OPS_ENABLED).toBe(false);
+    expect(
+      validateEnv({ DATABASE_URL: DB, NODE_ENV: 'production', AGENT_OPS_ENABLED: 'true' })
+        .AGENT_OPS_ENABLED,
+    ).toBe(true);
+    expect(validateEnv({ DATABASE_URL: DB, NODE_ENV: 'test' }).AGENT_OPS_WORKER_POLL_MS).toBe(0);
+    expect(() => validateEnv({ DATABASE_URL: DB, AGENT_OPS_MAX_COST_USD: '6' })).toThrow(
+      /AGENT_OPS_MAX_COST_USD/,
+    );
+    expect(() => validateEnv({ DATABASE_URL: DB, AGENT_OPS_MAX_TASKS: '7' })).toThrow(
+      /AGENT_OPS_MAX_TASKS/,
+    );
+    expect(() =>
+      validateEnv({
+        DATABASE_URL: DB,
+        AGENT_OPS_MAX_COST_USD: '1',
+        AGENT_OPS_DAILY_BUDGET_USD: '0.5',
+      }),
+    ).toThrow(/AGENT_OPS_DAILY_BUDGET_USD must be at least/);
+    expect(() => validateEnv({ DATABASE_URL: DB, AGENT_OPS_ENABLED: 'maybe' })).toThrow(
+      /AGENT_OPS_ENABLED/,
+    );
   });
 
   it('requires the API key for the anthropic provider and only allows listed models', () => {

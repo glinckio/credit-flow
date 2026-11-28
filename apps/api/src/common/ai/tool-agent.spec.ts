@@ -121,3 +121,48 @@ describe('runToolAgent caching', () => {
     expect(req.cache_control).toEqual({ type: 'ephemeral' });
   });
 });
+
+describe('runToolAgent — cancellation, deadline and trace (ADR-0013)', () => {
+  const toolTurn = (id: string): Reply => ({
+    stop: 'tool_use',
+    content: [{ type: 'tool_use', id, name: 'echo', input: { v: id } }],
+  });
+
+  it('stops with "cancelled" before the next request once shouldStop answers true', async () => {
+    const { client, requests } = fakeClient([toolTurn('a'), toolTurn('b'), toolTurn('c')]);
+    let checks = 0;
+    const r = await runToolAgent({
+      ...base,
+      client,
+      tools: [echo],
+      shouldStop: () => ++checks > 2,
+    });
+    expect(r.stop).toBe('cancelled');
+    expect(requests).toHaveLength(2);
+    expect(r.toolCalls).toHaveLength(2);
+  });
+
+  it('stops with "timeout" once the deadline has passed and never starts a request after it', async () => {
+    const { client, requests } = fakeClient([toolTurn('a')]);
+    const r = await runToolAgent({ ...base, client, tools: [echo], deadlineAt: Date.now() - 1 });
+    expect(r).toMatchObject({ stop: 'timeout', turns: 0 });
+    expect(requests).toHaveLength(0);
+  });
+
+  it('records output size and duration, and awaits onToolCall', async () => {
+    const { client } = fakeClient([toolTurn('a'), { stop: 'end_turn', content: [] }]);
+    const persisted: string[] = [];
+    const r = await runToolAgent({
+      ...base,
+      client,
+      tools: [echo],
+      onToolCall: async (c) => {
+        await new Promise((res) => setTimeout(res, 5));
+        persisted.push(`${c.name}:${c.outputChars}`);
+      },
+    });
+    expect(persisted).toEqual(['echo:5']);
+    expect(r.toolCalls[0]).toMatchObject({ outputChars: 5 });
+    expect(r.toolCalls[0]!.durationMs).toBeGreaterThanOrEqual(0);
+  });
+});

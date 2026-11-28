@@ -1,0 +1,308 @@
+# Agentic Operations — Plano de implementação
+
+- **Fonte central de verdade** da evolução agêntica do CreditFlow. Toda fase atualiza este arquivo (status, decisões, testes, riscos).
+- **Criado em:** 28/11/2026, na branch `feat/parte-b` (último commit `655f8e2`).
+- **Documentos relacionados:** [auditoria técnica](../architecture/AGENTIC-ARCHITECTURE-AUDIT.md), [ADR-0011](../decisions/ADR-0011-ia-apoio-ao-analista.md), [ADR-0012](../decisions/ADR-0012-agentes-de-teste-e-builder.md), [ADR-0013](../decisions/ADR-0013-agentic-operations.md) (criado na Fase 1).
+
+Legenda de status: ✅ concluído (com evidência) · 🟡 em andamento · ⏸️ bloqueado por decisão do usuário · ⬜ não iniciado.
+
+---
+
+## 0. Regras invariantes (valem para todas as fases)
+
+1. **O fluxo de crédito não muda.** Nenhum agente participa de aprovação/reprovação; `application.decide` continua humano (analista ou operador com `canDecide`; admin nunca). O pipeline determinístico do ADR-0011 permanece como está.
+2. **Agentes não tocam dados de clientes.** As ferramentas da camada agêntica só leem o repositório (sandbox) e, a partir da Fase 3, agregados sem conteúdo pessoal. Nenhuma ferramenta lê `customers`, `documents`, extrações ou arquivos do storage.
+3. **Toda execução tem limites**: custo (por solicitação e diário global), tempo de parede, turnos por agente, número de tarefas, ferramentas permitidas. Sem retentativa automática no código (o SDK faz no máximo 1).
+4. **Humano no circuito, em degraus independentes:**
+   `recomendação aprovada` ≠ `implementação autorizada` ≠ `PR aberto` ≠ `merge` ≠ `deploy`. Cada degrau exige uma autorização própria, registrada e auditada.
+5. **Execuções reais pagas** (botão no painel, CLI, evals) só com autorização explícita do usuário; testes automatizados usam clientes roteirizados, sem rede e sem custo.
+6. **Nada de dependência nova sem justificativa** registrada aqui ou em ADR.
+
+---
+
+## 1. Arquitetura atual verificada (Fase 0)
+
+Verificado por leitura do código, não só da documentação. Detalhes completos na [auditoria](../architecture/AGENTIC-ARCHITECTURE-AUDIT.md) (a auditoria ainda diz que o builder estava sem commit; ele foi commitado em `655f8e2`).
+
+| Camada                  | Estado real                                                                                                                                                                                                                                                    |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Produto                 | Monólito modular NestJS 12 + React 19 + PostgreSQL 17 (Prisma 7). Clientes, solicitações (máquina de estados), documentos, pendências, pareceres, decisão humana, auditoria append-only, dashboard, usuários. RBAC default-deny (`AccessGuard`), CSRF, helmet. |
+| IA de produto           | Workflow determinístico (ADR-0011): 1 chamada estruturada por documento + 1 chamada de narrativa, evidência verificada por código, detector de injeção, worker com fila no Postgres (`SKIP LOCKED` + lease). **Não é agente.**                                 |
+| Agentes existentes      | `runToolAgent` (`apps/api/src/common/ai/tool-agent.ts`): loop próprio sobre a Messages API, limites de turnos e custo, cache de prompt. Usado pelo **builder** (insights, admin, 4 ferramentas read-only) e pelos **agentes por papel** (CLI, banco isolado).  |
+| Orquestração            | Não existe orquestrador de agentes. Builder roda _fire-and-forget_ dentro do processo HTTP; agentes por papel são roteiros fixos.                                                                                                                              |
+| Persistência de agentes | `builder_runs` / `builder_insights`. **Trace de ferramentas descartado.** Insights gravados só no fim.                                                                                                                                                         |
+| Governança              | Insights aceitos/descartados/reabertos (admin). Sem teto diário, sem cancelamento, sem limite de tempo de parede.                                                                                                                                              |
+| Provedor                | Somente Messages API (`@anthropic-ai/sdk` ^1.14), modelo fechado `claude-haiku-5-5`. Sem Agent SDK, MCP, Managed Agents.                                                                                                                                       |
+| Instruções do projeto   | **Não existem `CLAUDE.md` nem `AGENTS.md`** no repositório. As regras vivem no README, `docs/` e ADRs; os comandos `.claude/commands/{builder,init-agents-tests}.md` exigem autorização a cada rodada paga.                                                    |
+
+### 1.1 Estado do Git no início
+
+- Branch `feat/parte-b`, 10 commits à frente de `main` (Parte B, B0–B6 + ADR-0012).
+- Único item não versionado: `docs/architecture/AGENTIC-ARCHITECTURE-AUDIT.md` (auditoria, preservada e não alterada).
+
+### 1.2 Baseline de testes (antes de qualquer alteração)
+
+Executado em 28/11/2026 com o Postgres do `docker compose` ativo:
+
+| Comando                              | Resultado                                                  |
+| ------------------------------------ | ---------------------------------------------------------- |
+| `pnpm typecheck`                     | ✅ sem erros                                               |
+| `pnpm test` (unit: shared, api, web) | ✅ 474 testes (shared 273 · api 121 · web 80), 43 arquivos |
+| `pnpm test:integration`              | ✅ 134 testes, 12 arquivos (Postgres real)                 |
+| `pnpm lint`                          | ✅ sem erros nem avisos                                    |
+
+E2E (Playwright) não foi executado nesta sessão (sobe API + web; ver seção 9).
+
+---
+
+## 2. Problemas e limitações identificados
+
+| #   | Problema                                                                                                                                                                               | Evidência                                                  | Tratado em                                                    |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------- |
+| L1  | Não há orquestrador, registro de agentes nem de ferramentas: cada agente é montado à mão.                                                                                              | `builder-agent.ts`, `agents/roles.ts`                      | Fase 1                                                        |
+| L2  | Builder roda dentro da requisição/processo HTTP (_fire-and-forget_), sem fila, lease ou heartbeat; reinício marca todas as execuções WEB como falhas (inseguro com várias instâncias). | `builder.service.ts` `start`, `failInterruptedBuilderRuns` | Fase 1 (novo runtime) / Fase 2 (builder migrado)              |
+| L3  | Trace de ferramentas não é persistido; insights só no fim (crash perde tudo).                                                                                                          | `builder-runner.ts`                                        | Fase 1 (novo runtime grava incrementalmente)                  |
+| L4  | `search_code` executa regex fornecida pelo modelo, sem limite, no event loop da API (ReDoS).                                                                                           | `RepositorySandbox.search`                                 | Fase 1 (nova ferramenta usa busca literal) / Fase 2 (builder) |
+| L5  | Sem teto de gasto global/diário; sem cancelamento; sem limite de tempo total do loop.                                                                                                  | `tool-agent.ts`, `ai-analysis.service.ts`                  | Fase 1 (Agentic Ops) / Fase 2 (demais)                        |
+| L6  | Builder habilitado em produção por padrão (envia código ao provedor).                                                                                                                  | ADR-0012 §4                                                | Fase 2 (decisão D1)                                           |
+| L7  | PII aos provedores protegida só por política ("dados sintéticos").                                                                                                                     | ADR-0011 §13                                               | Fase 2 (decisão D1)                                           |
+| L8  | Lease do worker de IA nunca renovado.                                                                                                                                                  | `ai-analysis.worker.ts`                                    | Fase 2                                                        |
+| L9  | Agentes não enxergam comportamento real (métricas, feedback, relatórios dos agentes por papel).                                                                                        | Auditoria §8                                               | Fase 3                                                        |
+| L10 | Sem `CLAUDE.md`/`AGENTS.md`: regras para agentes de desenvolvimento espalhadas.                                                                                                        | raiz do repo                                               | Fase 2                                                        |
+
+---
+
+## 3. Arquitetura agêntica proposta
+
+```mermaid
+flowchart TB
+  subgraph Web["Painel Agentic Operations (admin)"]
+    REQ[Nova solicitação<br/>linguagem natural]
+    HIST[Histórico / detalhe / trace]
+    REC[Recomendações<br/>aprovar · rejeitar · adiar]
+    DASH[Visão geral: custos, execuções]
+  end
+  subgraph API["API NestJS — módulo agent-ops"]
+    CTRL[AgentOpsController<br/>permissões agent_ops.*]
+    SVC[AgentOpsService<br/>governança: validação do pedido,<br/>teto por pedido e diário, cancelamento]
+  end
+  subgraph Runtime["Agent Runtime (worker, fora do ciclo HTTP)"]
+    WK[AgentOpsWorker<br/>fila Postgres SKIP LOCKED<br/>lease + heartbeat]
+    ORC[Orchestrator<br/>planejar → delegar → consolidar]
+    AR[Agent Registry<br/>agentes, versões, ferramentas]
+    TR[Tool Registry<br/>ferramentas, nível de acesso]
+    CTX[Context Builder<br/>contexto mínimo por tarefa]
+    LOOP[runToolAgent<br/>turnos · custo · prazo · cancelamento]
+  end
+  DB[(PostgreSQL<br/>agent_requests · agent_tasks<br/>agent_tool_calls · agent_findings · audit)]
+  REPO[(Repositório<br/>sandbox somente leitura)]
+  LLM[Anthropic Messages API]
+
+  REQ & HIST & REC & DASH --> CTRL --> SVC --> DB
+  WK --> DB
+  WK --> ORC
+  ORC --> AR & CTX
+  ORC -->|plano / consolidação<br/>saída estruturada validada| LLM
+  ORC -->|tarefa por especialista| LOOP
+  LOOP --> TR -->|list / read / search literal| REPO
+  LOOP -->|submit_finding| DB
+  LOOP --> LLM
+```
+
+### 3.1 Componentes
+
+| Componente               | Responsabilidade                                                                                                                                                                                                                                                                                                                    | Implementação                                             |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| **Orchestrator**         | Recebe a solicitação; pede ao modelo um **plano** (quais especialistas, com qual objetivo) em saída estruturada validada por código; executa as tarefas em sequência com orçamento dividido; consolida os achados num plano priorizado (saída estruturada validada; _fallback_ determinístico). Nunca deixa um agente chamar outro. | `apps/api/src/modules/agent-ops/orchestrator.ts`          |
+| **Agent Registry**       | Catálogo versionado em código: chave, nome, descrição, capacidades, ferramentas permitidas, prompt de sistema, esforço. Validado em teste (toda ferramenta existe; nenhuma é de escrita fora do próprio registro de achados).                                                                                                       | `agent-registry.ts`                                       |
+| **Specialized Agents**   | `architecture`, `security`, `performance`, `quality` (qualidade e testes), `operations` (observabilidade, configuração, resiliência, custo de IA).                                                                                                                                                                                  | `agent-registry.ts`                                       |
+| **Tool Registry**        | Ferramentas com nível de acesso (`read` / `record`) e descrição; um agente recebe só as que o registro lista. Fase 1: `list_dir`, `read_file`, `search_text` (literal, sem regex do modelo), `submit_finding`.                                                                                                                      | `tool-registry.ts`                                        |
+| **Agent Runtime**        | Worker com fila no Postgres (`FOR UPDATE SKIP LOCKED`), lease com **heartbeat**, recuperação de execuções interrompidas. A requisição HTTP só enfileira. Na Fase 2 ganha entrypoint de processo separado.                                                                                                                           | `agent-ops.worker.ts`                                     |
+| **Execution Management** | Estados `QUEUED → PLANNING → RUNNING → CONSOLIDATING → SUCCEEDED/PARTIAL/FAILED/CANCELLED`; tarefas `PENDING → RUNNING → SUCCEEDED/FAILED/SKIPPED/CANCELLED`; limites de custo, prazo, turnos; cancelamento cooperativo checado antes de cada turno.                                                                                | worker + `runToolAgent` (novos `shouldStop`/`deadlineAt`) |
+| **Context Management**   | Cada tarefa recebe: objetivo, a solicitação (marcada como dado), visão geral fixa do projeto e títulos de achados já registrados (para não repetir). Nada de histórico de outras tarefas nem dados de clientes.                                                                                                                     | `context.ts`                                              |
+| **Observability**        | Por solicitação/tarefa: tokens, custo estimado, turnos, duração, motivo de parada, erro; trace de cada chamada de ferramenta (nome, entrada resumida, ok/erro, duração, tamanho da saída); visão geral agregada.                                                                                                                    | tabelas `agent_*` + `GET /agent-ops/overview`             |
+| **Human-in-the-loop**    | Cada achado tem decisão `PENDING/APPROVED/REJECTED/DEFERRED` com nota, autor e data; auditada. Aprovar **não** autoriza implementação (texto explícito na tela e no contrato).                                                                                                                                                      | `AgentOpsService.decide`                                  |
+
+### 3.2 Messages API vs. Claude Agent SDK — decisão
+
+**Continuar na Messages API com o loop próprio (`runToolAgent`).** Motivos verificados:
+
+- O loop já tem o que a governança exige: limites de turnos e custo, cache de prompt, erros como `tool_result`, nenhuma ferramenta embutida. Faltavam cancelamento e prazo — dezenas de linhas, adicionadas na Fase 1.
+- O Agent SDK traz o _harness_ do Claude Code (ferramentas de arquivo, shell, subprocesso). Para análise somente leitura isso é privilégio a mais para restringir, não a menos para construir — o mesmo motivo do ADR-0011 §2 e ADR-0012 §1.
+- Sem dependência nova.
+
+**Reavaliar na Fase 6** (implementação de código em ambiente isolado): aí ferramentas de edição/shell num sandbox descartável são exatamente o necessário, e o Agent SDK (ou Managed Agents, que já entrega sandbox hospedado) passa a ser candidato natural. Decisão pendente D4.
+
+### 3.3 Por que um orquestrador híbrido (modelo planeja, código governa)
+
+- O **plano** precisa entender a linguagem natural do pedido → chamada de modelo com saída estruturada (`json_schema`), sem ferramentas. O código valida: agente existe, sem duplicatas, objetivo com tamanho mínimo/máximo, no máximo `AGENT_OPS_MAX_TASKS`. Plano inválido ou falha do provedor → **plano determinístico** (todos os especialistas cujas palavras-chave aparecem no pedido; senão, todos até o limite).
+- A **execução** é código: ordem, orçamento, prazo, cancelamento, persistência. Agentes não conversam entre si; o único canal entre tarefas é o banco (títulos de achados anteriores), montado pelo Context Builder.
+- A **consolidação** é outra chamada estruturada que só pode referenciar achados existentes; validação em código (refs válidas, todo achado CRITICAL/HIGH presente). Falhou → ordenação determinística por severidade.
+
+---
+
+## 4. Estratégia de migração
+
+1. **Aditiva.** Novo módulo `agent-ops`, novas tabelas, novas rotas, nova permissão, nova área web. Nada existente é alterado na Fase 1, exceto extensões compatíveis em `runToolAgent` (parâmetros opcionais) e acréscimos à matriz de permissões do admin.
+2. **Builder continua funcionando** como está. Na Fase 2 ele é migrado para o runtime novo (vira o agente `product-insights` do registro) e a página antiga redireciona — só depois de paridade testada.
+3. **Agentes por papel** continuam como ferramenta de CLI; na Fase 3 seus relatórios viram contexto (somente leitura) para os agentes.
+4. **Desligável:** `AGENT_OPS_ENABLED=false` remove o worker e faz as rotas de execução responderem 503; leitura do histórico continua.
+
+---
+
+## 5. Fases
+
+### Fase 0 — Auditoria e baseline ✅
+
+- **Entregas:** auditoria (`docs/architecture/AGENTIC-ARCHITECTURE-AUDIT.md`), este plano, baseline de testes.
+- **Critério de conclusão:** plano escrito; baseline registrada (seção 9).
+
+### Fase 1 — Fundação + primeira entrega de Agentic Operations (somente análise) ✅
+
+- **Depende de:** Fase 0.
+- **Backend**
+  - [x] Contratos em `packages/shared/src/agent-ops.ts` (enums, limites, tipos de resposta, validação do texto do pedido contra dados pessoais).
+  - [x] Permissões `agent_ops.read`, `agent_ops.request`, `agent_ops.review` (admin).
+  - [x] Migration: `agent_requests`, `agent_tasks`, `agent_tool_calls`, `agent_findings` + índice parcial "uma solicitação ativa" + CHECKs.
+  - [x] `runToolAgent`: `shouldStop` (cancelamento), `deadlineAt` (prazo), `durationMs` no trace — opcionais, compatíveis.
+  - [x] Tool Registry (busca literal, sandbox reaproveitado) e Agent Registry (5 especialistas).
+  - [x] Orchestrator (planejar → delegar → consolidar) com _fallbacks_ determinísticos.
+  - [x] Worker com fila, lease + heartbeat, recuperação de interrompidas, cancelamento cooperativo.
+  - [x] Service + controller: criar solicitação (validação, teto por pedido e diário, uma ativa), listar, detalhar (tarefas, trace, achados, plano), cancelar, decidir achado, visão geral, catálogo de agentes, configuração.
+  - [x] Variáveis de ambiente validadas (`AGENT_OPS_*`).
+  - [x] Auditoria: `agent_ops.request_created`, `.request_cancel_requested`, `.request_completed`, `.request_failed`, `.request_cancelled`, `.finding_decided`.
+- **Frontend**
+  - [x] Área "Agentic Operations" (`/admin/agentic`): visão geral, nova solicitação (com teto de custo e confirmação), histórico, catálogo de agentes.
+  - [x] Detalhe da solicitação: plano do orquestrador, tarefas com trace, relatório priorizado, achados com aprovar/rejeitar/adiar.
+  - [x] Recomendações (todas as solicitações, filtro por decisão).
+- **Testes de aceitação**
+  - Unit: validação do pedido (PII), registros (ferramentas existem, nenhuma de escrita), validação de plano e de consolidação, _fallbacks_, busca literal, `runToolAgent` com cancelamento e prazo.
+  - Integração (Postgres real, cliente roteirizado): admin cria pedido → worker planeja, delega 2 especialistas, grava trace e achados, consolida → SUCCEEDED; analista/operador recebem 403; pedido com CPF válido → 400; segunda solicitação ativa → 409; teto diário → 409; cancelamento → CANCELLED sem novas chamadas; decisão de achado auditada; provedor falhando no plano → plano determinístico; lease expirado → FAILED/interrupted; desabilitado → 503.
+  - Web: página principal (lista, criação com confirmação), detalhe (tarefas, decisões), recomendações.
+  - Regressão: toda a suíte existente verde (typecheck, lint, unit, integração).
+- **Critério de conclusão:** todos os itens acima com testes verdes e evidência na seção 9. **Uma rodada real paga não é exigida para concluir** (exige autorização — D5); sem ela, a qualidade dos agentes reais fica "não medida".
+
+### Fase 2 — Runtime isolado e endurecimento 🟡
+
+- **Depende de:** Fase 1 concluída; decisão D1.
+- [ ] **Próxima atividade.** Entrypoint de worker em processo separado (`apps/api/src/worker.ts`, mesmo código, sem HTTP); API pode rodar com `AGENT_OPS_WORKER_POLL_MS=0`. Cuidado verificado: `BuilderService.onModuleInit` marca como falhas todas as execuções WEB ativas — um segundo processo com o `AppModule` inteiro mataria execuções vivas da API; o worker precisa de um módulo próprio (sem `BuilderModule`) ou o builder precisa migrar antes.
+- [ ] Migrar o builder para o runtime/registro (agente `product-insights`), com busca literal (fecha L4) e trace; página antiga redireciona para Agentic Operations.
+- [ ] Lease com heartbeat no worker da análise de IA (L8); teto diário também para análise de IA e builder (L5).
+- [ ] ⏸️ (D1) Builder desligado em produção por padrão (L6) e trava técnica de dados (L7). Agentic Ops já nasce desligado em produção (`AGENT_OPS_ENABLED`).
+- [x] `CLAUDE.md`/`AGENTS.md` com as regras invariantes (L10) — feito em 28/11/2026.
+- [ ] `structuredCall` e `RepositorySandbox` movidos para `src/common/ai` (hoje `agent-ops` importa de `ai-analysis/provider` e de `builder/builder-agent`).
+- **Aceite:** testes de dois workers concorrentes (sem dupla execução; lease renovado), builder com paridade de comportamento, suíte completa verde.
+
+### Fase 3 — Agentes com dados operacionais (somente agregados) ⬜
+
+- **Depende de:** Fase 2.
+- Ferramentas read-only novas no Tool Registry: métricas agregadas de IA (`AiMetricsService`), taxa de feedback incorreto por assunto, resumo do último relatório dos agentes por papel, baseline do eval, achados/insights anteriores com decisão (deduplicação e aprendizado com rejeições).
+- Classificação de dados por ferramenta (`dataClass: code | aggregate`) e teste que proíbe ferramentas `personal`.
+- Deduplicação determinística de achados (título/arquivos vs. abertos).
+- **Aceite:** testes provando que nenhuma ferramenta retorna conteúdo de documento, nome, CPF/CNPJ, e-mail; evals offline de dedup.
+
+### Fase 4 — Investigação aprofundada e acompanhamento ⬜
+
+- "Investigar mais" a partir de um achado (tarefa de acompanhamento com objetivo derivado, mesmo governo de custo).
+- Execuções agendadas com orçamento mensal (só após D2).
+- Comparação entre execuções (achados novos, resolvidos, recorrentes).
+- **Aceite:** integração + web; limites mensais testados.
+
+### Fase 5 — Propostas de implementação (sem executar) ⬜
+
+- Um agente gera, para uma recomendação **aprovada**, uma proposta de mudança (arquivos afetados, passos, testes, riscos) como artefato persistido. Sem escrita no repositório.
+- Novo degrau de autorização: "autorizar implementação" (permissão própria, auditada), distinto de aprovar a recomendação.
+- **Aceite:** testes de permissão e de separação dos degraus.
+
+### Fase 6 — Implementação em ambiente isolado + Pull Request ⏸️
+
+- **Bloqueada até:** D3 (ambiente isolado), D4 (SDK/plataforma), D6 (credenciais GitHub de escopo mínimo) e autorização explícita do usuário.
+- Execução em sandbox descartável (container/worktree sem segredos de produção), testes obrigatórios antes de abrir PR, PR sempre em rascunho para revisão humana. **Nunca** merge nem deploy automáticos.
+
+---
+
+## 6. Alterações por camada (Fase 1)
+
+| Camada | Alteração                                                                                                                                                                                                                    |
+| ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Banco  | Migration `agent_ops`: 5 enums, 4 tabelas, índice parcial de uma solicitação ativa, CHECKs (finalizada tem `finished_at`; falha tem `error_code`; custo ≥ 0). Nenhuma tabela existente alterada além das relações em `User`. |
+| Shared | `agent-ops.ts` (enums espelhados no Prisma e checados em teste, tipos de resposta, limites, `screenAgentRequestText`), permissões novas.                                                                                     |
+| API    | Módulo `agent-ops` (controller, service, worker, orchestrator, registries, context, consolidation); extensões opcionais em `runToolAgent`; `env.ts` com `AGENT_OPS_*`; `.env.example`.                                       |
+| Web    | `features/agent-ops/*` (3 páginas), rotas e item de navegação.                                                                                                                                                               |
+| Docs   | ADR-0013, este plano, `security.md` (seção Agentic Ops).                                                                                                                                                                     |
+
+## 7. Segurança e permissões
+
+| Ameaça / requisito                                   | Controle                                                                                                                                                                                                                                                                                                           |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Agente decidir crédito                               | Nenhuma ferramenta toca solicitações/decisões; agentes não têm sessão de usuário; prompts proíbem recomendar aprovação automática.                                                                                                                                                                                 |
+| Dados de clientes ao modelo                          | Ferramentas só leem o repositório (sandbox esconde `.env*`, chaves, `var/`, storage, `.git`); o texto do pedido é rejeitado se contiver CPF/CNPJ válido, e-mail ou sequência longa de dígitos.                                                                                                                     |
+| Prompt injection (arquivos do repo, texto do pedido) | Conteúdo marcado como dado nos prompts; ferramentas somente leitura; saídas estruturadas validadas por código; o plano só pode escolher agentes do registro; achados só referenciam arquivos existentes; consolidação só referencia achados existentes. Pior caso: achado enganoso — filtrado pela revisão humana. |
+| ReDoS / travar a API                                 | Ferramenta nova usa busca literal; limites de tamanho de arquivo e de resultados.                                                                                                                                                                                                                                  |
+| Custo descontrolado                                  | Teto por solicitação (`AGENT_OPS_MAX_COST_USD`, máx. 5), teto diário global (`AGENT_OPS_DAILY_BUDGET_USD`), uma solicitação ativa por vez, turnos por tarefa, prazo total.                                                                                                                                         |
+| Escalada de privilégio entre agentes                 | Agentes não se chamam; cada tarefa recebe só as ferramentas do registro; o orquestrador é código.                                                                                                                                                                                                                  |
+| Rastreabilidade                                      | Trace de ferramentas, custos e decisões persistidos; auditoria transacional das ações humanas e de sistema.                                                                                                                                                                                                        |
+| Permissões                                           | `agent_ops.read` (ver), `agent_ops.request` (criar/cancelar), `agent_ops.review` (decidir achados) — hoje todas do admin, separadas para permitir segregação futura.                                                                                                                                               |
+
+## 8. Riscos e decisões pendentes
+
+| ID  | Decisão / risco                                                                                                                                                                                                                                                               | Quem decide                 | Bloqueia                                       |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- | ---------------------------------------------- |
+| D1  | Agentic Ops e builder em **produção**: código-fonte vai ao provedor. Padrão adotado: `AGENT_OPS_ENABLED` desligado quando `NODE_ENV=production`, a menos que explicitamente ligado. Confirmar se o builder deve seguir o mesmo padrão (muda comportamento atual do ADR-0012). | Usuário (produto/segurança) | Fase 2 (parte)                                 |
+| D2  | Valores de teto: por pedido (padrão US$ 0,50) e diário (padrão US$ 2,00); orçamento mensal para agendamentos.                                                                                                                                                                 | Usuário (custo)             | Fase 4                                         |
+| D3  | Ambiente isolado para implementação (container local, CI efêmero, Managed Agents).                                                                                                                                                                                            | Usuário                     | Fase 6                                         |
+| D4  | Plataforma do agente implementador (loop próprio + ferramentas de edição vs. Agent SDK vs. Managed Agents).                                                                                                                                                                   | Arquitetura + usuário       | Fase 6                                         |
+| D5  | **Autorizar uma rodada real paga** de Agentic Operations para medir a qualidade dos especialistas (teto sugerido: US$ 0,50).                                                                                                                                                  | Usuário (custo)             | Medição de qualidade da Fase 1 (não a entrega) |
+| D6  | Credenciais GitHub com escopo mínimo (só PR em rascunho).                                                                                                                                                                                                                     | Usuário                     | Fase 6                                         |
+| R1  | Qualidade dos achados do Haiku 5.5 em análise ampla pode ser rasa/repetitiva. Mitigação: objetivos focados por especialista, dedup, revisão humana; medir com D5.                                                                                                             | —                           | —                                              |
+| R2  | Worker ainda no processo da API na Fase 1 (heartbeat evita marcação indevida; isolamento real na Fase 2).                                                                                                                                                                     | —                           | —                                              |
+| R3  | `structuredCall` importado de `ai-analysis/provider` (fronteira de módulo); mover na Fase 2.                                                                                                                                                                                  | —                           | —                                              |
+
+---
+
+## 9. Registro de execução
+
+_(atualizado ao fim de cada fase)_
+
+### 28/11/2026 — Fase 0 e Fase 1
+
+**Decisões tomadas:** ver [ADR-0013](../decisions/ADR-0013-agentic-operations.md) (orquestrador híbrido; registros fechados; runtime com fila + heartbeat; limites por solicitação e diário; busca literal; aprovação ≠ implementação; Messages API mantida; Agentic Ops desligado em produção por padrão).
+
+**Entregue (backend):**
+
+| Item                                                                                                                                      | Arquivo                                                                             |
+| ----------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Contratos, limites, filtro de dados pessoais do pedido                                                                                    | `packages/shared/src/agent-ops.ts`                                                  |
+| Permissões `agent_ops.read/request/review` (admin)                                                                                        | `packages/shared/src/permissions.ts`                                                |
+| Migration (4 tabelas, 5 enums, índice de solicitação ativa única, CHECKs, trace append-only)                                              | `apps/api/prisma/migrations/20261128200110_agent_ops/`                              |
+| `runToolAgent`: `shouldStop`, `deadlineAt`, `requestTimeoutMs`, `outputChars`/`durationMs` no trace (opcionais)                           | `apps/api/src/common/ai/tool-agent.ts`                                              |
+| Busca literal no sandbox (`searchText`) — aditivo; `search` do builder inalterado                                                         | `apps/api/src/modules/builder/builder-agent.ts`                                     |
+| Agent Registry (5 especialistas), Tool Registry (4 ferramentas), Context Builder, planejamento e consolidação com validação e _fallbacks_ | `apps/api/src/modules/agent-ops/{agent-registry,tool-registry,context,planning}.ts` |
+| Orchestrator (planejar → delegar → consolidar)                                                                                            | `apps/api/src/modules/agent-ops/orchestrator.ts`                                    |
+| Runtime (fila `SKIP LOCKED`, lease 60 s + heartbeat 20 s, interrompidas → `FAILED/interrupted`)                                           | `apps/api/src/modules/agent-ops/agent-ops.worker.ts`                                |
+| Governança + API REST (`/agent-ops/config, overview, agents, tools, requests, requests/:id, requests/:id/cancel, findings, findings/:id`) | `agent-ops.service.ts`, `agent-ops.controller.ts`, `agent-ops.settings.ts`          |
+| Variáveis `AGENT_OPS_*` validadas                                                                                                         | `apps/api/src/config/env.ts`, `.env.example`                                        |
+
+**Entregue (frontend):** área **Agentic Operations** no menu do admin — `/admin/agentic` (visão geral, nova solicitação com confirmação do teto, histórico, catálogo de agentes), `/admin/agentic/solicitacoes/:id` (plano do orquestrador, tarefas com rastro de ferramentas, plano priorizado, achados com aprovar/rejeitar/adiar/reabrir + nota, cancelar), `/admin/agentic/recomendacoes` (filtros por decisão e severidade). Código em `apps/web/src/features/agent-ops/`.
+
+**Documentação:** ADR-0013, `docs/security.md`, `AGENTS.md`, `CLAUDE.md`, este plano.
+
+**Testes executados (28/11/2026):**
+
+| Comando                 | Antes                   | Depois                                                                                                                                            |
+| ----------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pnpm typecheck`        | ✅                      | ✅                                                                                                                                                |
+| `pnpm lint`             | ✅ 0 avisos             | ✅ 0 avisos                                                                                                                                       |
+| `pnpm test`             | ✅ 474 (273 · 121 · 80) | ✅ 515 (shared 289 · api 140 · web 86)                                                                                                            |
+| `pnpm test:integration` | ✅ 134                  | ✅ 143 (13 arquivos)                                                                                                                              |
+| `pnpm build`            | —                       | ✅                                                                                                                                                |
+| `pnpm format:check`     | —                       | ⚠️ falha só em `docs/architecture/AGENTIC-ARCHITECTURE-AUDIT.md` (arquivo pré-existente, não versionado, não alterado por decisão de preservação) |
+| E2E (Playwright)        | não executado           | não executado (exige subir API + web; nenhuma tela do fluxo principal foi alterada)                                                               |
+
+Novos testes: shared (filtro de CPF/CNPJ/e-mail/números; matriz de permissões), API unit (registros, busca literal contra regex patológica, validação de achado/plano/relatório, _fallbacks_, contexto, cancelamento/prazo do loop, env), integração (fluxo completo com cliente roteirizado: plano → 2 especialistas → trace → achados → consolidação → decisão auditada; somente admin; pedido com CPF → 400 antes de qualquer chamada; uma ativa → 409; cancelar na fila; teto diário → 409; provedor fora → plano e relatório determinísticos; sem achados → `FAILED/no-findings`; cancelamento no meio → para antes da próxima chamada; lease expirado → `FAILED/interrupted`; sem chave → 503; trace append-only; paridade de enums), web (visão geral, envio só após confirmação, indisponível, 403 para analista, detalhe com trace e aprovação, recomendações com filtros).
+
+**Smoke no ambiente de desenvolvimento** (API real, banco de dev, sem chamada paga): login admin → `config` disponível (modelo `claude-haiku-5-5`, teto US$ 0,50, diário US$ 2,00), `agents` 5, `tools` 4, `overview`/`requests`/`findings` vazios; `POST /requests` com CPF → 400.
+
+**Não verificado:** qualidade real dos especialistas (nenhuma rodada paga foi feita — decisão D5); navegação visual autenticada no navegador (telas cobertas por testes de componente).
+
+**Riscos para a Fase 2:** worker separado não pode carregar o `BuilderModule` (ver item acima); o heartbeat do worker de IA mexe no pipeline do ADR-0011 e precisa de teste de dois workers; migrar o builder muda uma tela existente (paridade e redirecionamento).

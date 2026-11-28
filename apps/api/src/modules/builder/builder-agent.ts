@@ -140,6 +140,41 @@ export class RepositorySandbox {
     return out.length ? out.join('\n') : 'Nenhuma ocorrência.';
   }
 
+  /**
+   * Case-insensitive LITERAL search (ADR-0013): no model-supplied regular
+   * expression runs in the API process, so a pathological pattern cannot block
+   * the event loop. Same visibility rules and limits as `search`.
+   */
+  async searchText(query: string, path = '.'): Promise<string> {
+    const needle = query.trim().toLowerCase();
+    if (needle.length < 2 || needle.length > 200)
+      throw new Error('O texto buscado deve ter entre 2 e 200 caracteres.');
+    const start = await this.resolve(path);
+    const out: string[] = [];
+    const scan = async (abs: string): Promise<void> => {
+      if ((await stat(abs)).size > MAX_FILE_BYTES) return;
+      const lines = (await readFile(abs, 'utf8')).split('\n');
+      for (let i = 0; i < lines.length && out.length < MAX_SEARCH_RESULTS; i++) {
+        if (lines[i]!.toLowerCase().includes(needle))
+          out.push(`${this.rel(abs)}:${i + 1}: ${lines[i]!.trim().slice(0, 200)}`);
+      }
+    };
+    const walk = async (dir: string): Promise<void> => {
+      for (const e of await readdir(dir, { withFileTypes: true })) {
+        if (out.length >= MAX_SEARCH_RESULTS) return;
+        if (HIDDEN_SEGMENTS.has(e.name) || isSecret(e.name)) continue;
+        const abs = join(dir, e.name);
+        if (e.isDirectory()) await walk(abs);
+        else if (e.isFile() && TEXT_EXTENSIONS.test(e.name) && e.name !== 'pnpm-lock.yaml')
+          await scan(abs);
+      }
+    };
+    const info = await stat(start);
+    if (info.isDirectory()) await walk(start);
+    else if (info.isFile()) await scan(start);
+    return out.length ? out.join('\n') : 'Nenhuma ocorrência.';
+  }
+
   async exists(path: string): Promise<boolean> {
     return this.resolve(path).then(
       () => true,

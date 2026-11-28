@@ -1,0 +1,426 @@
+import {
+  AGENT_REQUEST_TEXT_MESSAGES,
+  type AgentFindingSeverity,
+  type AgentFindingView,
+  type AgentOpsConfigView,
+  type AgentOpsOverview,
+  type AgentReport,
+  type AgentRequestDetail,
+  type AgentRequestStatus,
+  type AgentRequestSummary,
+  type RecommendationDecision,
+  SEVERITY_ORDER,
+  isActiveAgentRequest,
+  screenAgentRequestText,
+} from '@creditflow/shared';
+import { HttpStatus, Injectable } from '@nestjs/common';
+import { AppException, Problems } from '../../common/http/app-exception.js';
+import { Prisma } from '../../generated/prisma/client.js';
+import { PrismaService } from '../../infra/prisma/prisma.service.js';
+import { AuditService } from '../audit/audit.service.js';
+import type { AuthUser } from '../auth/auth-user.js';
+import { agentByKey } from './agent-registry.js';
+import { AgentOpsSettings } from './agent-ops.settings.js';
+
+const ACTIVE: AgentRequestStatus[] = ['QUEUED', 'PLANNING', 'RUNNING', 'CONSOLIDATING'];
+const startOfUtcDay = (d = new Date()) =>
+  new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+const usd = (v: { toFixed(n: number): string } | null | undefined) => (v ?? 0).toFixed(6);
+const iso = (d: Date | null) => d?.toISOString() ?? null;
+
+const summarySelect = {
+  id: true,
+  prompt: true,
+  status: true,
+  model: true,
+  maxCostUsd: true,
+  costUsd: true,
+  inputTokens: true,
+  outputTokens: true,
+  errorCode: true,
+  cancelRequestedAt: true,
+  queuedAt: true,
+  startedAt: true,
+  finishedAt: true,
+  requestedBy: { select: { id: true, name: true } },
+  _count: { select: { tasks: true, findings: true } },
+} satisfies Prisma.AgentRequestSelect;
+type SummaryRow = Prisma.AgentRequestGetPayload<{ select: typeof summarySelect }>;
+
+const findingInclude = {
+  decidedBy: { select: { id: true, name: true } },
+} satisfies Prisma.AgentFindingInclude;
+type FindingRow = Prisma.AgentFindingGetPayload<{ include: typeof findingInclude }>;
+
+/**
+ * Agentic Operations (ADR-0013) — governance layer used by the HTTP API.
+ * Only enqueues work (the worker runs it), enforces the request screening,
+ * the per-request and daily cost ceilings and "one active request at a time",
+ * exposes history and traces, and records human decisions on findings.
+ */
+@Injectable()
+export class AgentOpsService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+    private readonly settings: AgentOpsSettings,
+  ) {}
+
+  async spentTodayUsd(): Promise<number> {
+    const [spent, active] = await Promise.all([
+      this.prisma.agentRequest.aggregate({
+        _sum: { costUsd: true },
+        where: { queuedAt: { gte: startOfUtcDay() } },
+      }),
+      this.prisma.agentRequest.findMany({
+        where: { status: { in: ACTIVE } },
+        select: { maxCostUsd: true, costUsd: true },
+      }),
+    ]);
+    // Active requests count at their ceiling: they may still spend up to it.
+    const reserved = active.reduce((s, r) => s + Number(r.maxCostUsd) - Number(r.costUsd), 0);
+    return Number(spent._sum.costUsd ?? 0) + reserved;
+  }
+
+  async configView(): Promise<AgentOpsConfigView> {
+    const { available, reason } = this.settings.view();
+    const l = this.settings.limits();
+    return {
+      available,
+      reason,
+      model: l.model,
+      maxCostUsd: l.maxCostUsd,
+      dailyBudgetUsd: l.dailyBudgetUsd,
+      spentTodayUsd: Math.round((await this.spentTodayUsd()) * 1e6) / 1e6,
+      maxTasks: l.maxTasks,
+      maxTurnsPerTask: l.maxTurnsPerTask,
+      timeoutMs: l.timeoutMs,
+    };
+  }
+
+  async create(actor: AuthUser, rawPrompt: string): Promise<AgentRequestDetail> {
+    const { available, reason } = this.settings.view();
+    if (!available)
+      throw new AppException(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        'agent-ops-unavailable',
+        'Agentic Operations indisponível',
+        reason ?? undefined,
+      );
+    const screened = screenAgentRequestText(rawPrompt);
+    if (!screened.ok)
+      throw new AppException(
+        HttpStatus.BAD_REQUEST,
+        'validation-error',
+        'Solicitação inválida',
+        'Corrija o texto da solicitação.',
+        [
+          {
+            field: 'prompt',
+            messages: screened.problems.map((p) => AGENT_REQUEST_TEXT_MESSAGES[p]),
+          },
+        ],
+      );
+    const l = this.settings.limits();
+    if ((await this.spentTodayUsd()) + l.maxCostUsd > l.dailyBudgetUsd + 1e-9)
+      throw Problems.conflict(
+        'agent-ops-daily-budget',
+        'Orçamento diário de Agentic Operations atingido',
+        `O teto diário é US$ ${l.dailyBudgetUsd.toFixed(2)}. Tente novamente amanhã (UTC) ou ajuste AGENT_OPS_DAILY_BUDGET_USD.`,
+      );
+
+    let id: string;
+    try {
+      id = await this.prisma.$transaction(async (tx) => {
+        const req = await tx.agentRequest.create({
+          data: {
+            prompt: screened.text,
+            requestedById: actor.id,
+            model: l.model,
+            maxCostUsd: new Prisma.Decimal(l.maxCostUsd.toFixed(6)),
+            maxTasks: l.maxTasks,
+            maxTurnsPerTask: l.maxTurnsPerTask,
+            timeoutMs: l.timeoutMs,
+          },
+        });
+        await this.audit.record(tx, {
+          actorId: actor.id,
+          action: 'agent_ops.request_created',
+          entityType: 'AgentRequest',
+          entityId: req.id,
+          // The text itself stays in the request row; the audit keeps metadata only.
+          after: {
+            model: l.model,
+            maxCostUsd: l.maxCostUsd,
+            maxTasks: l.maxTasks,
+            promptChars: screened.text.length,
+          },
+        });
+        return req.id;
+      });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002')
+        throw Problems.conflict(
+          'agent-request-in-progress',
+          'Já existe uma solicitação de Agentic Operations em andamento',
+          'Aguarde o término ou cancele a solicitação atual.',
+        );
+      throw err;
+    }
+    return this.get(id);
+  }
+
+  async cancel(actor: AuthUser, id: string): Promise<AgentRequestDetail> {
+    const req = await this.prisma.agentRequest.findUnique({ where: { id } });
+    if (!req) throw Problems.notFound('Solicitação');
+    if (!isActiveAgentRequest(req.status))
+      throw Problems.conflict('agent-request-finished', 'A solicitação já terminou');
+    await this.prisma.$transaction(async (tx) => {
+      if (req.status === 'QUEUED') {
+        // Not claimed yet: cancelled right away (the claim skips cancel-requested rows).
+        await tx.agentRequest.updateMany({
+          where: { id, status: 'QUEUED' },
+          data: {
+            status: 'CANCELLED',
+            cancelRequestedAt: new Date(),
+            cancelRequestedById: actor.id,
+            finishedAt: new Date(),
+          },
+        });
+      } else {
+        await tx.agentRequest.updateMany({
+          where: { id, cancelRequestedAt: null },
+          data: { cancelRequestedAt: new Date(), cancelRequestedById: actor.id },
+        });
+      }
+      await this.audit.record(tx, {
+        actorId: actor.id,
+        action: 'agent_ops.request_cancel_requested',
+        entityType: 'AgentRequest',
+        entityId: id,
+        before: { status: req.status },
+      });
+    });
+    return this.get(id);
+  }
+
+  async list(): Promise<AgentRequestSummary[]> {
+    const rows = await this.prisma.agentRequest.findMany({
+      orderBy: { queuedAt: 'desc' },
+      take: 50,
+      select: summarySelect,
+    });
+    return rows.map(toSummary);
+  }
+
+  async get(id: string): Promise<AgentRequestDetail> {
+    const row = await this.prisma.agentRequest.findUnique({
+      where: { id },
+      select: {
+        ...summarySelect,
+        planSource: true,
+        planSummary: true,
+        report: true,
+        tasks: {
+          orderBy: { seq: 'asc' },
+          include: { toolCalls: { orderBy: { seq: 'asc' } } },
+        },
+        findings: { include: findingInclude },
+      },
+    });
+    if (!row) throw Problems.notFound('Solicitação');
+    return {
+      ...toSummary(row),
+      planSource: (row.planSource as AgentRequestDetail['planSource']) ?? null,
+      planSummary: row.planSummary,
+      report: (row.report as unknown as AgentReport | null) ?? null,
+      tasks: row.tasks.map((t) => ({
+        id: t.id,
+        seq: t.seq,
+        agentKey: t.agentKey,
+        agentName: agentByKey(t.agentKey)?.name ?? t.agentKey,
+        agentVersion: t.agentVersion,
+        objective: t.objective,
+        status: t.status,
+        stopReason: t.stopReason,
+        errorCode: t.errorCode,
+        summary: t.summary,
+        turns: t.turns,
+        inputTokens: t.inputTokens,
+        outputTokens: t.outputTokens,
+        costUsd: usd(t.costUsd),
+        startedAt: iso(t.startedAt),
+        finishedAt: iso(t.finishedAt),
+        toolCalls: t.toolCalls.map((c) => ({
+          seq: c.seq,
+          tool: c.tool,
+          input: c.input,
+          ok: c.ok,
+          outputChars: c.outputChars,
+          durationMs: c.durationMs,
+        })),
+      })),
+      findings: sortFindings(row.findings.map(toFinding)),
+    };
+  }
+
+  async listFindings(filter: {
+    decision?: RecommendationDecision;
+    severity?: AgentFindingSeverity;
+  }): Promise<AgentFindingView[]> {
+    const rows = await this.prisma.agentFinding.findMany({
+      where: { decision: filter.decision, severity: filter.severity },
+      // Enum order in PostgreSQL follows the declaration (CRITICAL → LOW), sorted before the limit.
+      orderBy: [{ severity: 'asc' }, { createdAt: 'desc' }],
+      take: 200,
+      include: findingInclude,
+    });
+    return rows.map(toFinding);
+  }
+
+  async decide(
+    actor: AuthUser,
+    id: string,
+    decision: RecommendationDecision,
+    note?: string,
+  ): Promise<AgentFindingView> {
+    const existing = await this.prisma.agentFinding.findUnique({ where: { id } });
+    if (!existing) throw Problems.notFound('Recomendação');
+    const cleanNote = note?.trim() ? note.trim().slice(0, 500) : null;
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const row = await tx.agentFinding.update({
+        where: { id },
+        data:
+          decision === 'PENDING'
+            ? { decision, decisionNote: null, decidedById: null, decidedAt: null }
+            : { decision, decisionNote: cleanNote, decidedById: actor.id, decidedAt: new Date() },
+        include: findingInclude,
+      });
+      await this.audit.record(tx, {
+        actorId: actor.id,
+        action: 'agent_ops.finding_decided',
+        entityType: 'AgentFinding',
+        entityId: id,
+        before: { decision: existing.decision },
+        after: {
+          decision,
+          requestId: existing.requestId,
+          ref: existing.ref,
+          severity: existing.severity,
+          category: existing.category,
+          hasNote: decision !== 'PENDING' && cleanNote !== null,
+          // Approving a recommendation never authorizes implementation (ADR-0013).
+          implementationAuthorized: false,
+        },
+      });
+      return row;
+    });
+    return toFinding(updated);
+  }
+
+  async overview(): Promise<AgentOpsOverview> {
+    const since = new Date(Date.now() - 30 * 24 * 3600 * 1000);
+    const [byStatus, today, month, finished, byDecision, pending] = await Promise.all([
+      this.prisma.agentRequest.groupBy({
+        by: ['status'],
+        where: { queuedAt: { gte: since } },
+        _count: { _all: true },
+      }),
+      this.prisma.agentRequest.aggregate({
+        _sum: { costUsd: true },
+        where: { queuedAt: { gte: startOfUtcDay() } },
+      }),
+      this.prisma.agentRequest.aggregate({
+        _sum: { costUsd: true },
+        where: { queuedAt: { gte: since } },
+      }),
+      this.prisma.agentRequest.findMany({
+        where: { queuedAt: { gte: since }, startedAt: { not: null }, finishedAt: { not: null } },
+        select: { startedAt: true, finishedAt: true },
+      }),
+      this.prisma.agentFinding.groupBy({ by: ['decision'], _count: { _all: true } }),
+      this.prisma.agentFinding.groupBy({
+        by: ['severity'],
+        where: { decision: 'PENDING' },
+        _count: { _all: true },
+      }),
+    ]);
+    const statusCounts = Object.fromEntries(byStatus.map((r) => [r.status, r._count._all]));
+    const durations = finished.map((r) => r.finishedAt!.getTime() - r.startedAt!.getTime());
+    return {
+      requests30d: byStatus.reduce((s, r) => s + r._count._all, 0),
+      byStatus30d: statusCounts,
+      active: ACTIVE.reduce((s, st) => s + (statusCounts[st] ?? 0), 0),
+      costTodayUsd: usd(today._sum.costUsd),
+      cost30dUsd: usd(month._sum.costUsd),
+      avgDurationMs30d: durations.length
+        ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length)
+        : null,
+      findingsByDecision: {
+        PENDING: 0,
+        APPROVED: 0,
+        REJECTED: 0,
+        DEFERRED: 0,
+        ...Object.fromEntries(byDecision.map((r) => [r.decision, r._count._all])),
+      },
+      findingsBySeverityPending: {
+        CRITICAL: 0,
+        HIGH: 0,
+        MEDIUM: 0,
+        LOW: 0,
+        ...Object.fromEntries(pending.map((r) => [r.severity, r._count._all])),
+      },
+    };
+  }
+}
+
+function toSummary(r: SummaryRow): AgentRequestSummary {
+  return {
+    id: r.id,
+    prompt: r.prompt,
+    status: r.status,
+    requestedBy: r.requestedBy,
+    model: r.model,
+    maxCostUsd: usd(r.maxCostUsd),
+    costUsd: usd(r.costUsd),
+    inputTokens: r.inputTokens,
+    outputTokens: r.outputTokens,
+    taskCount: r._count.tasks,
+    findingCount: r._count.findings,
+    errorCode: r.errorCode,
+    cancelRequested: r.cancelRequestedAt !== null,
+    queuedAt: r.queuedAt.toISOString(),
+    startedAt: iso(r.startedAt),
+    finishedAt: iso(r.finishedAt),
+  };
+}
+
+function toFinding(f: FindingRow): AgentFindingView {
+  return {
+    id: f.id,
+    requestId: f.requestId,
+    taskId: f.taskId,
+    ref: f.ref,
+    agentKey: f.agentKey,
+    title: f.title,
+    category: f.category,
+    severity: f.severity,
+    area: f.area,
+    description: f.description,
+    evidence: f.evidence,
+    recommendation: f.recommendation,
+    files: f.files,
+    decision: f.decision,
+    decisionNote: f.decisionNote,
+    decidedBy: f.decidedBy,
+    decidedAt: iso(f.decidedAt),
+    createdAt: f.createdAt.toISOString(),
+  };
+}
+
+const sortFindings = (list: AgentFindingView[]) =>
+  list.sort(
+    (a, b) =>
+      SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity) ||
+      Number(a.ref.slice(1)) - Number(b.ref.slice(1)),
+  );

@@ -1,4 +1,5 @@
 import {
+  AGENT_OPS_SHARED_ENUMS,
   AI_SHARED_ENUMS,
   BUILDER_SHARED_ENUMS,
   SHARED_ENUMS,
@@ -74,7 +75,12 @@ describe('database schema (integration, real PostgreSQL)', () => {
     const dbEnums = new Map<string, string[]>();
     for (const r of rows) dbEnums.set(r.typname, [...(dbEnums.get(r.typname) ?? []), r.enumlabel]);
 
-    const mirrored = { ...SHARED_ENUMS, ...AI_SHARED_ENUMS, ...BUILDER_SHARED_ENUMS };
+    const mirrored = {
+      ...SHARED_ENUMS,
+      ...AI_SHARED_ENUMS,
+      ...BUILDER_SHARED_ENUMS,
+      ...AGENT_OPS_SHARED_ENUMS,
+    };
     for (const [name, values] of Object.entries(mirrored)) {
       expect(dbEnums.get(name), `enum ${name}`).toEqual(Object.values(values));
     }

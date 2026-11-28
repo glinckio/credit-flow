@@ -1,0 +1,438 @@
+import type Anthropic from '@anthropic-ai/sdk';
+import {
+  type AgentFindingCategory,
+  type AgentFindingSeverity,
+  type AgentReport,
+  AgentRequestStatus,
+  AgentTaskStatus,
+  requestCostUsd,
+} from '@creditflow/shared';
+import { Prisma, type PrismaClient } from '../../generated/prisma/client.js';
+import { type AgentRunResult, runToolAgent } from '../../common/ai/tool-agent.js';
+import { structuredCall } from '../ai-analysis/provider/anthropic-structured-call.js';
+import { RepositorySandbox } from '../builder/builder-agent.js';
+import { AGENT_REGISTRY, agentByKey, systemPromptFor } from './agent-registry.js';
+import { buildTaskMessage } from './context.js';
+import {
+  type FindingForReport,
+  type Plan,
+  REPORT_SYSTEM_PROMPT,
+  deterministicPlan,
+  deterministicReport,
+  planSchema,
+  planSystemPrompt,
+  planUserMessage,
+  reportSchema,
+  reportUserMessage,
+  validatePlan,
+  validateReport,
+} from './planning.js';
+import { type FindingDraft, buildTools, summarizeToolInput } from './tool-registry.js';
+
+/**
+ * Orchestrator (ADR-0013): plan → delegate → consolidate, for ONE request.
+ *
+ * - The model proposes the plan and the consolidated report (structured
+ *   output, validated by code, deterministic fallbacks). Control flow, limits
+ *   and persistence are code.
+ * - Specialists never talk to each other: each task runs alone, with its own
+ *   tools from the registry; the only thing carried between tasks is the list
+ *   of finding titles, built by the Context Builder.
+ * - Limits: request cost ceiling (split among the remaining tasks, with a
+ *   reserve for the consolidation), wall-clock deadline, turns per task,
+ *   cooperative cancellation checked before every model request.
+ * - Findings and the tool trace are persisted as they happen: a crash keeps them.
+ * - Never throws for model/provider problems; unexpected errors propagate to
+ *   the worker, which fails the request.
+ */
+
+type Db = Pick<
+  PrismaClient,
+  'agentRequest' | 'agentTask' | 'agentToolCall' | 'agentFinding' | 'auditEvent' | '$transaction'
+>;
+
+export interface OrchestratorDeps {
+  db: Db;
+  client: Pick<Anthropic, 'messages'>;
+  sourceDir: string;
+  /** Per model request. */
+  requestTimeoutMs: number;
+}
+
+const ACTIVE = ['QUEUED', 'PLANNING', 'RUNNING', 'CONSOLIDATING'] as const;
+/** Kept for the consolidation call. */
+const reserveFor = (maxCost: number) => Math.min(0.05, maxCost * 0.15);
+/** Below this per-task budget a specialist cannot do useful work. */
+const MIN_TASK_BUDGET_USD = 0.002;
+
+class Interrupted extends Error {}
+
+export async function orchestrate(deps: OrchestratorDeps, requestId: string): Promise<void> {
+  const { db, client } = deps;
+  const req = await db.agentRequest.findUniqueOrThrow({ where: { id: requestId } });
+  const model = req.model;
+  const maxCost = Number(req.maxCostUsd);
+  const deadlineAt = (req.startedAt ?? new Date()).getTime() + req.timeoutMs;
+  const usage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+
+  const cancelRequested = async () =>
+    (
+      await db.agentRequest.findUnique({
+        where: { id: requestId },
+        select: { cancelRequestedAt: true },
+      })
+    )?.cancelRequestedAt != null;
+
+  /** Moves the request forward only while it is still active (an interrupted run is never revived). */
+  const setStatus = async (
+    status: AgentRequestStatus,
+    data: Prisma.AgentRequestUpdateManyMutationInput = {},
+  ) => {
+    const { count } = await db.agentRequest.updateMany({
+      where: { id: requestId, status: { in: [...ACTIVE] } },
+      data: { status, ...data },
+    });
+    if (count === 0) throw new Interrupted();
+  };
+  const persistUsage = () =>
+    db.agentRequest.updateMany({
+      where: { id: requestId, status: { in: [...ACTIVE] } },
+      data: {
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        costUsd: new Prisma.Decimal(usage.costUsd.toFixed(6)),
+      },
+    });
+  const addUsage = (input: number, output: number, cost: number) => {
+    usage.inputTokens += input;
+    usage.outputTokens += output;
+    usage.costUsd += cost;
+  };
+
+  try {
+    // ─────────────────────────────── plan ───────────────────────────────
+    await setStatus(AgentRequestStatus.PLANNING);
+    if (await cancelRequested()) {
+      await finish(deps, requestId, 'CANCELLED', null, usage);
+      return;
+    }
+
+    let plan: Plan;
+    const planCall = await structuredCall(client, {
+      model,
+      effort: 'low',
+      timeoutMs: deps.requestTimeoutMs,
+      maxTokens: 4000,
+      system: planSystemPrompt(AGENT_REGISTRY, req.maxTasks),
+      content: [{ type: 'text', text: planUserMessage(req.prompt) }],
+      schema: planSchema(AGENT_REGISTRY),
+    });
+    addUsage(
+      planCall.usage.inputTokens,
+      planCall.usage.outputTokens,
+      requestCostUsd(model, planCall.usage.inputTokens, planCall.usage.outputTokens),
+    );
+    if (planCall.kind === 'ok') {
+      const v = validatePlan(planCall.output, AGENT_REGISTRY, req.maxTasks);
+      plan = v.ok
+        ? v.plan
+        : deterministicPlan(
+            req.prompt,
+            AGENT_REGISTRY,
+            req.maxTasks,
+            `plano do modelo inválido: ${v.reason}`,
+          );
+    } else {
+      plan = deterministicPlan(
+        req.prompt,
+        AGENT_REGISTRY,
+        req.maxTasks,
+        `falha do provedor: ${planCall.code}`,
+      );
+    }
+    await db.$transaction(async (tx) => {
+      await tx.agentTask.createMany({
+        data: plan.tasks.map((t, i) => ({
+          requestId,
+          seq: i + 1,
+          agentKey: t.agentKey,
+          agentVersion: agentByKey(t.agentKey)!.version,
+          objective: t.objective,
+        })),
+      });
+    });
+    await setStatus(AgentRequestStatus.RUNNING, {
+      planSource: plan.source,
+      planSummary: plan.summary || null,
+    });
+    await persistUsage();
+
+    // ─────────────────────────────── delegate ───────────────────────────────
+    const repo = await RepositorySandbox.open(deps.sourceDir);
+    const tasks = await db.agentTask.findMany({ where: { requestId }, orderBy: { seq: 'asc' } });
+    const recorded: Array<{ ref: string; agentKey: string; title: string }> = [];
+    const rejected = (
+      await db.agentFinding.findMany({
+        where: { decision: 'REJECTED', requestId: { not: requestId } },
+        orderBy: { decidedAt: 'desc' },
+        take: 20,
+        select: { title: true },
+      })
+    ).map((f) => f.title);
+    const reserve = reserveFor(maxCost);
+    let cancelled = false;
+
+    for (const [index, task] of tasks.entries()) {
+      const agent = agentByKey(task.agentKey)!;
+      const skip = async (status: AgentTaskStatus, errorCode: string | null) =>
+        db.agentTask.update({
+          where: { id: task.id },
+          data: { status, errorCode, finishedAt: new Date() },
+        });
+      if (cancelled || (await cancelRequested())) {
+        cancelled = true;
+        await skip(AgentTaskStatus.CANCELLED, null);
+        continue;
+      }
+      if (Date.now() >= deadlineAt) {
+        await skip(AgentTaskStatus.SKIPPED, 'timeout');
+        continue;
+      }
+      const perTask = (maxCost - usage.costUsd - reserve) / (tasks.length - index);
+      if (perTask < MIN_TASK_BUDGET_USD) {
+        await skip(AgentTaskStatus.SKIPPED, 'budget');
+        continue;
+      }
+
+      await db.agentTask.update({
+        where: { id: task.id },
+        data: { status: AgentTaskStatus.RUNNING, startedAt: new Date() },
+      });
+      let taskFindings = 0;
+      let toolSeq = 0;
+      const sink = {
+        count: () => taskFindings,
+        submit: async (draft: FindingDraft) => {
+          const ref = `F${recorded.length + 1}`;
+          await db.agentFinding.create({
+            data: { ...draft, requestId, taskId: task.id, ref, agentKey: agent.key },
+          });
+          recorded.push({ ref, agentKey: agent.key, title: draft.title });
+          taskFindings++;
+          return ref;
+        },
+      };
+
+      let result: AgentRunResult;
+      try {
+        result = await runToolAgent({
+          client,
+          model,
+          effort: agent.effort,
+          system: systemPromptFor(agent),
+          task: buildTaskMessage({
+            objective: task.objective,
+            prompt: req.prompt,
+            recorded,
+            rejected,
+          }),
+          tools: buildTools(agent.tools, { repo, findings: sink }),
+          maxTurns: req.maxTurnsPerTask,
+          maxCostUsd: perTask,
+          maxTokens: 8000,
+          deadlineAt,
+          requestTimeoutMs: deps.requestTimeoutMs,
+          shouldStop: cancelRequested,
+          onToolCall: async (call) => {
+            toolSeq++;
+            await db.agentToolCall.create({
+              data: {
+                taskId: task.id,
+                seq: toolSeq,
+                tool: call.name,
+                input: summarizeToolInput(call.name, call.input) as Prisma.InputJsonValue,
+                ok: call.ok,
+                outputChars: call.outputChars,
+                durationMs: call.durationMs,
+              },
+            });
+          },
+        });
+      } catch (err) {
+        if (err instanceof Interrupted) throw err;
+        // A tool or persistence problem inside the loop: this task fails, the request goes on.
+        result = {
+          stop: 'error',
+          finalText: '',
+          turns: 0,
+          toolCalls: [],
+          usage: { inputTokens: 0, outputTokens: 0 },
+          costUsd: 0,
+          error: err instanceof Error ? err.constructor.name : 'unknown',
+        };
+      }
+      addUsage(result.usage.inputTokens, result.usage.outputTokens, result.costUsd);
+      if (result.stop === 'cancelled') cancelled = true;
+
+      const status: AgentTaskStatus =
+        result.stop === 'cancelled'
+          ? AgentTaskStatus.CANCELLED
+          : result.stop === 'done' || taskFindings > 0
+            ? AgentTaskStatus.SUCCEEDED
+            : AgentTaskStatus.FAILED;
+      const errorCode =
+        status !== AgentTaskStatus.FAILED
+          ? null
+          : result.stop === 'error'
+            ? 'provider-error'
+            : result.stop === 'refusal'
+              ? 'refused'
+              : result.stop;
+      await db.agentTask.update({
+        where: { id: task.id },
+        data: {
+          status,
+          stopReason: result.stop,
+          errorCode,
+          summary: result.finalText.slice(0, 2000) || null,
+          turns: result.turns,
+          inputTokens: result.usage.inputTokens,
+          outputTokens: result.usage.outputTokens,
+          costUsd: new Prisma.Decimal(result.costUsd.toFixed(6)),
+          finishedAt: new Date(),
+        },
+      });
+      await persistUsage();
+    }
+
+    // ─────────────────────────────── consolidate ───────────────────────────────
+    const findings: FindingForReport[] = (
+      await db.agentFinding.findMany({ where: { requestId }, orderBy: { createdAt: 'asc' } })
+    ).map((f) => ({
+      ref: f.ref,
+      agentKey: f.agentKey,
+      title: f.title,
+      category: f.category as AgentFindingCategory,
+      severity: f.severity as AgentFindingSeverity,
+      area: f.area,
+      recommendation: f.recommendation,
+    }));
+
+    let report: AgentReport | null = null;
+    if (findings.length) {
+      if (!cancelled) await setStatus(AgentRequestStatus.CONSOLIDATING);
+      if (cancelled) report = deterministicReport(findings, 'solicitação cancelada');
+      else if (Date.now() >= deadlineAt) report = deterministicReport(findings, 'prazo esgotado');
+      else if (maxCost - usage.costUsd < Math.min(reserve, 0.005))
+        report = deterministicReport(findings, 'orçamento esgotado');
+      else {
+        const call = await structuredCall(client, {
+          model,
+          effort: 'low',
+          timeoutMs: deps.requestTimeoutMs,
+          maxTokens: 6000,
+          system: REPORT_SYSTEM_PROMPT,
+          content: [{ type: 'text', text: reportUserMessage(findings) }],
+          schema: reportSchema,
+        });
+        addUsage(
+          call.usage.inputTokens,
+          call.usage.outputTokens,
+          requestCostUsd(model, call.usage.inputTokens, call.usage.outputTokens),
+        );
+        if (call.kind === 'ok') {
+          const v = validateReport(call.output, findings);
+          report = v.ok
+            ? v.report
+            : deterministicReport(
+                findings,
+                `plano do modelo rejeitado: ${v.reasons.slice(0, 5).join(', ')}`,
+              );
+        } else {
+          report = deterministicReport(findings, `falha do provedor: ${call.code}`);
+        }
+      }
+    }
+
+    // ─────────────────────────────── outcome ───────────────────────────────
+    const final = await db.agentTask.findMany({ where: { requestId } });
+    let status: AgentRequestStatus;
+    let errorCode: string | null = null;
+    if (cancelled || (await cancelRequested())) status = AgentRequestStatus.CANCELLED;
+    else if (findings.length === 0) {
+      status = AgentRequestStatus.FAILED;
+      errorCode = final.every((t) => t.errorCode === 'provider-error' || t.errorCode === 'refused')
+        ? 'provider-error'
+        : final.some((t) => t.errorCode === 'timeout' || t.stopReason === 'timeout')
+          ? 'timeout'
+          : 'no-findings';
+    } else
+      status = final.every((t) => t.status === 'SUCCEEDED' && t.stopReason === 'done')
+        ? AgentRequestStatus.SUCCEEDED
+        : AgentRequestStatus.PARTIAL;
+    await finish(deps, requestId, status, errorCode, usage, report, findings.length);
+  } catch (err) {
+    if (err instanceof Interrupted) return; // already finished elsewhere (lease expired)
+    throw err;
+  }
+}
+
+/** Final state + audit, in one transaction, only if the request is still active. */
+export async function finish(
+  deps: Pick<OrchestratorDeps, 'db'>,
+  requestId: string,
+  status: AgentRequestStatus,
+  errorCode: string | null,
+  usage: { inputTokens: number; outputTokens: number; costUsd: number },
+  report: AgentReport | null = null,
+  findings = 0,
+): Promise<boolean> {
+  return deps.db.$transaction(async (tx) => {
+    const { count } = await tx.agentRequest.updateMany({
+      where: { id: requestId, status: { in: [...ACTIVE] } },
+      data: {
+        status,
+        errorCode: status === 'FAILED' ? (errorCode ?? 'internal-error') : null,
+        report: report ? (report as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        costUsd: new Prisma.Decimal(usage.costUsd.toFixed(6)),
+        finishedAt: new Date(),
+        leaseExpiresAt: null,
+      },
+    });
+    if (count === 0) return false;
+    // Tasks never started stay consistent with the final state.
+    await tx.agentTask.updateMany({
+      where: { requestId, status: { in: ['PENDING', 'RUNNING'] } },
+      data: {
+        status: status === 'CANCELLED' ? 'CANCELLED' : 'FAILED',
+        errorCode: status === 'CANCELLED' ? null : (errorCode ?? 'internal-error'),
+        finishedAt: new Date(),
+      },
+    });
+    await tx.auditEvent.create({
+      data: {
+        actorId: null,
+        action:
+          status === 'FAILED'
+            ? 'agent_ops.request_failed'
+            : status === 'CANCELLED'
+              ? 'agent_ops.request_cancelled'
+              : 'agent_ops.request_completed',
+        entityType: 'AgentRequest',
+        entityId: requestId,
+        after: {
+          status,
+          errorCode: status === 'FAILED' ? (errorCode ?? 'internal-error') : null,
+          findings,
+          reportSource: report?.source ?? null,
+          inputTokens: usage.inputTokens,
+          outputTokens: usage.outputTokens,
+          costUsd: Number(usage.costUsd.toFixed(6)),
+        },
+      },
+    });
+    return true;
+  });
+}

@@ -22,9 +22,22 @@ export interface ToolCallRecord {
   ok: boolean;
   /** Truncated output, for reports. */
   output: string;
+  /** Full output length (before truncation). */
+  outputChars: number;
+  durationMs: number;
 }
 
-export type AgentStop = 'done' | 'max_turns' | 'budget' | 'refusal' | 'max_tokens' | 'error';
+export type AgentStop =
+  | 'done'
+  | 'max_turns'
+  | 'budget'
+  | 'refusal'
+  | 'max_tokens'
+  | 'error'
+  /** shouldStop() answered true (e.g. an admin cancelled the request). */
+  | 'cancelled'
+  /** deadlineAt reached (wall-clock limit). */
+  | 'timeout';
 
 export interface AgentRunResult {
   stop: AgentStop;
@@ -47,7 +60,14 @@ export interface AgentRunOptions {
   /** Stop before a request once the estimated spend reaches this amount. */
   maxCostUsd: number;
   maxTokens?: number;
-  onToolCall?: (call: ToolCallRecord) => void;
+  /** Awaited after each tool call (e.g. to persist the trace). Errors are not caught. */
+  onToolCall?: (call: ToolCallRecord) => void | Promise<void>;
+  /** Checked before every model request; true stops the loop with 'cancelled'. */
+  shouldStop?: () => boolean | Promise<boolean>;
+  /** Epoch ms. No model request starts after it; the loop stops with 'timeout'. */
+  deadlineAt?: number;
+  /** Overrides the client's per-request timeout (capped by the remaining time to deadlineAt). */
+  requestTimeoutMs?: number;
 }
 
 const MAX_TOOL_OUTPUT = 20_000;
@@ -98,20 +118,32 @@ export async function runToolAgent(o: AgentRunOptions): Promise<AgentRunResult> 
   while (true) {
     if (result.turns >= o.maxTurns) return { ...result, stop: 'max_turns' };
     if (result.costUsd + lastRequestCost > o.maxCostUsd) return { ...result, stop: 'budget' };
+    if (o.deadlineAt !== undefined && Date.now() >= o.deadlineAt)
+      return { ...result, stop: 'timeout' };
+    if (o.shouldStop && (await o.shouldStop())) return { ...result, stop: 'cancelled' };
     result.turns++;
+
+    const remaining = o.deadlineAt === undefined ? undefined : o.deadlineAt - Date.now();
+    const timeout =
+      remaining === undefined
+        ? o.requestTimeoutMs
+        : Math.max(1_000, Math.min(o.requestTimeoutMs ?? remaining, remaining));
 
     let response: Anthropic.Message;
     try {
-      response = await o.client.messages.create({
-        model: o.model,
-        max_tokens: o.maxTokens ?? 8000,
-        // Static prefix cached explicitly; the growing history cached automatically.
-        system: [{ type: 'text', text: o.system, cache_control: { type: 'ephemeral' } }],
-        cache_control: { type: 'ephemeral' },
-        tools,
-        output_config: { effort: o.effort ?? 'low' },
-        messages,
-      });
+      response = await o.client.messages.create(
+        {
+          model: o.model,
+          max_tokens: o.maxTokens ?? 8000,
+          // Static prefix cached explicitly; the growing history cached automatically.
+          system: [{ type: 'text', text: o.system, cache_control: { type: 'ephemeral' } }],
+          cache_control: { type: 'ephemeral' },
+          tools,
+          output_config: { effort: o.effort ?? 'low' },
+          messages,
+        },
+        timeout === undefined ? undefined : { timeout },
+      );
     } catch (err) {
       const status = err instanceof Anthropic.APIError ? ` ${err.status ?? ''}` : '';
       const name = err instanceof Error ? err.constructor.name : 'unknown';
@@ -145,6 +177,7 @@ export async function runToolAgent(o: AgentRunOptions): Promise<AgentRunResult> 
       const tool = byName.get(block.name);
       let output: string;
       let ok = true;
+      const started = Date.now();
       try {
         if (!tool) throw new Error(`Ferramenta desconhecida: ${block.name}`);
         output = await tool.run((block.input ?? {}) as Record<string, unknown>);
@@ -152,9 +185,16 @@ export async function runToolAgent(o: AgentRunOptions): Promise<AgentRunResult> 
         ok = false;
         output = `Erro: ${err instanceof Error ? err.message : String(err)}`;
       }
-      const call = { name: block.name, input: block.input, ok, output: clip(output, 2_000) };
+      const call: ToolCallRecord = {
+        name: block.name,
+        input: block.input,
+        ok,
+        output: clip(output, 2_000),
+        outputChars: output.length,
+        durationMs: Date.now() - started,
+      };
       result.toolCalls.push(call);
-      o.onToolCall?.(call);
+      await o.onToolCall?.(call);
       results.push({
         type: 'tool_result',
         tool_use_id: block.id,

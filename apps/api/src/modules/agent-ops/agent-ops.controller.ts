@@ -1,0 +1,168 @@
+import { Body, Controller, Get, HttpCode, Param, Patch, Post, Query } from '@nestjs/common';
+import {
+  ApiAcceptedResponse,
+  ApiConflictResponse,
+  ApiCookieAuth,
+  ApiOperation,
+  ApiProperty,
+  ApiPropertyOptional,
+  ApiServiceUnavailableResponse,
+  ApiTags,
+} from '@nestjs/swagger';
+import {
+  AGENT_OPS_LIMITS,
+  AgentFindingSeverity,
+  Permission,
+  RecommendationDecision,
+} from '@creditflow/shared';
+import { IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
+import { UuidParamPipe } from '../../common/uuid-param.pipe.js';
+import { CurrentUser, RequirePermissions } from '../auth/access.decorators.js';
+import type { AuthUser } from '../auth/auth-user.js';
+import { SESSION_COOKIE } from '../auth/session.service.js';
+import { agentViews } from './agent-registry.js';
+import { AgentOpsService } from './agent-ops.service.js';
+import { toolViews } from './tool-registry.js';
+
+const DECISIONS = Object.values(RecommendationDecision);
+const SEVERITIES = Object.values(AgentFindingSeverity);
+
+export class CreateAgentRequestDto {
+  @ApiProperty({
+    description:
+      'Pedido em linguagem natural, sobre o PROJETO (nunca sobre clientes). Sem CPF/CNPJ, e-mails ou números longos.',
+    example:
+      'Analise o projeto, identifique oportunidades de melhoria na arquitetura, segurança e performance, investigue os problemas encontrados e apresente um plano priorizado.',
+  })
+  @IsString({ message: 'prompt deve ser texto' })
+  // Exact limits are checked (with friendly messages) by screenAgentRequestText.
+  @MaxLength(AGENT_OPS_LIMITS.promptMax * 2, { message: 'prompt longo demais' })
+  prompt!: string;
+}
+
+export class DecideFindingDto {
+  @ApiProperty({ enum: DECISIONS, description: 'Aprovar NÃO autoriza implementação.' })
+  @IsIn(DECISIONS, { message: 'decision deve ser PENDING, APPROVED, REJECTED ou DEFERRED' })
+  decision!: RecommendationDecision;
+
+  @ApiPropertyOptional({ maxLength: AGENT_OPS_LIMITS.decisionNote })
+  @IsOptional()
+  @IsString()
+  @MaxLength(AGENT_OPS_LIMITS.decisionNote, {
+    message: `note aceita até ${AGENT_OPS_LIMITS.decisionNote} caracteres`,
+  })
+  note?: string;
+}
+
+export class ListFindingsQueryDto {
+  @ApiPropertyOptional({ enum: DECISIONS })
+  @IsOptional()
+  @IsIn(DECISIONS, { message: 'decision inválida' })
+  decision?: RecommendationDecision;
+
+  @ApiPropertyOptional({ enum: SEVERITIES })
+  @IsOptional()
+  @IsIn(SEVERITIES, { message: 'severity inválida' })
+  severity?: AgentFindingSeverity;
+}
+
+/**
+ * Agentic Operations (ADR-0013): admin area to ask the orchestrator for an
+ * analysis of the project, follow executions and decide on recommendations.
+ * Analysis only: nothing here changes code, data or credit decisions.
+ */
+@ApiTags('agent-ops')
+@ApiCookieAuth(SESSION_COOKIE)
+@Controller('agent-ops')
+export class AgentOpsController {
+  constructor(private readonly service: AgentOpsService) {}
+
+  @Get('config')
+  @RequirePermissions(Permission.AGENT_OPS_READ)
+  @ApiOperation({ summary: 'Disponibilidade, modelo, limites e gasto do dia (admin)' })
+  config() {
+    return this.service.configView();
+  }
+
+  @Get('overview')
+  @RequirePermissions(Permission.AGENT_OPS_READ)
+  @ApiOperation({ summary: 'Visão geral: execuções, custos, duração e recomendações (admin)' })
+  overview() {
+    return this.service.overview();
+  }
+
+  @Get('agents')
+  @RequirePermissions(Permission.AGENT_OPS_READ)
+  @ApiOperation({ summary: 'Catálogo de agentes especialistas (Agent Registry)' })
+  agents() {
+    return agentViews();
+  }
+
+  @Get('tools')
+  @RequirePermissions(Permission.AGENT_OPS_READ)
+  @ApiOperation({ summary: 'Ferramentas disponíveis aos agentes (Tool Registry)' })
+  tools() {
+    return toolViews();
+  }
+
+  @Get('requests')
+  @RequirePermissions(Permission.AGENT_OPS_READ)
+  @ApiOperation({ summary: 'Últimas solicitações (histórico)' })
+  list() {
+    return this.service.list();
+  }
+
+  @Post('requests')
+  @HttpCode(202)
+  @RequirePermissions(Permission.AGENT_OPS_REQUEST)
+  @ApiOperation({
+    summary: 'Nova solicitação de análise (admin)',
+    description:
+      'Enfileira a solicitação; o worker executa o orquestrador fora da requisição. Tem custo (modelo de IA), limitado por AGENT_OPS_MAX_COST_USD e pelo teto diário.',
+  })
+  @ApiAcceptedResponse({ description: 'Solicitação na fila.' })
+  @ApiConflictResponse({ description: '`agent-request-in-progress` ou `agent-ops-daily-budget`.' })
+  @ApiServiceUnavailableResponse({ description: '`agent-ops-unavailable`.' })
+  create(@CurrentUser() actor: AuthUser, @Body() dto: CreateAgentRequestDto) {
+    return this.service.create(actor, dto.prompt);
+  }
+
+  @Get('requests/:id')
+  @RequirePermissions(Permission.AGENT_OPS_READ)
+  @ApiOperation({ summary: 'Detalhe: plano, tarefas, trace de ferramentas, achados e relatório' })
+  get(@Param('id', new UuidParamPipe('Solicitação')) id: string) {
+    return this.service.get(id);
+  }
+
+  @Post('requests/:id/cancel')
+  @HttpCode(200)
+  @RequirePermissions(Permission.AGENT_OPS_REQUEST)
+  @ApiOperation({ summary: 'Cancelar (cooperativo: para antes da próxima chamada ao modelo)' })
+  cancel(
+    @CurrentUser() actor: AuthUser,
+    @Param('id', new UuidParamPipe('Solicitação')) id: string,
+  ) {
+    return this.service.cancel(actor, id);
+  }
+
+  @Get('findings')
+  @RequirePermissions(Permission.AGENT_OPS_READ)
+  @ApiOperation({ summary: 'Recomendações de todas as solicitações, mais severas primeiro' })
+  findings(@Query() q: ListFindingsQueryDto) {
+    return this.service.listFindings(q);
+  }
+
+  @Patch('findings/:id')
+  @RequirePermissions(Permission.AGENT_OPS_REVIEW)
+  @ApiOperation({
+    summary: 'Aprovar, rejeitar, adiar ou reabrir uma recomendação',
+    description: 'Aprovar registra concordância com a recomendação; NÃO autoriza implementação.',
+  })
+  decide(
+    @CurrentUser() actor: AuthUser,
+    @Param('id', new UuidParamPipe('Recomendação')) id: string,
+    @Body() dto: DecideFindingDto,
+  ) {
+    return this.service.decide(actor, id, dto.decision, dto.note);
+  }
+}

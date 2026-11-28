@@ -52,6 +52,23 @@ export interface Env {
   /** The builder stops before a request once its estimated cost reaches this. */
   BUILDER_MAX_COST_USD: number;
   BUILDER_MAX_TURNS: number;
+  /**
+   * Agentic Operations (ADR-0013). Default: on outside production, off in
+   * production unless explicitly enabled (source code is sent to the provider).
+   * Also requires ANTHROPIC_API_KEY and the source code (BUILDER_SOURCE_DIR).
+   */
+  AGENT_OPS_ENABLED: boolean;
+  /** Ceiling per request (estimated US$); the orchestrator stops before crossing it. */
+  AGENT_OPS_MAX_COST_USD: number;
+  /** Global ceiling per UTC day across all requests; new requests are refused once reached. */
+  AGENT_OPS_DAILY_BUDGET_USD: number;
+  /** Specialist tasks per request (hard ceiling 6). */
+  AGENT_OPS_MAX_TASKS: number;
+  AGENT_OPS_MAX_TURNS_PER_TASK: number;
+  /** Wall-clock limit of a whole request. */
+  AGENT_OPS_TIMEOUT_MS: number;
+  /** Worker polling interval; 0 disables the in-process worker (tests drive it explicitly). */
+  AGENT_OPS_WORKER_POLL_MS: number;
 }
 
 const LOG_LEVELS: Env['LOG_LEVEL'][] = [
@@ -175,6 +192,30 @@ export function validateEnv(raw: Record<string, unknown>): Env {
     errors.push('BUILDER_MAX_COST_USD must be a number greater than 0 and at most 5');
   }
   const builderMaxTurns = intIn('BUILDER_MAX_TURNS', 40, 5, 150);
+  const agentOpsEnabled = parseBool(raw.AGENT_OPS_ENABLED, nodeEnv !== 'production');
+  if (agentOpsEnabled === undefined) errors.push('AGENT_OPS_ENABLED must be true or false');
+  const usdIn = (name: string, fallback: number, max: number): number => {
+    const r = raw[name];
+    const v = r === undefined || r === '' ? fallback : Number(r);
+    if (!Number.isFinite(v) || v <= 0 || v > max) {
+      errors.push(`${name} must be a number greater than 0 and at most ${max}`);
+    }
+    return v;
+  };
+  const agentOpsMaxCost = usdIn('AGENT_OPS_MAX_COST_USD', 0.5, 5);
+  const agentOpsDailyBudget = usdIn('AGENT_OPS_DAILY_BUDGET_USD', 2, 50);
+  if (agentOpsDailyBudget < agentOpsMaxCost) {
+    errors.push('AGENT_OPS_DAILY_BUDGET_USD must be at least AGENT_OPS_MAX_COST_USD');
+  }
+  const agentOpsMaxTasks = intIn('AGENT_OPS_MAX_TASKS', 4, 1, 6);
+  const agentOpsMaxTurns = intIn('AGENT_OPS_MAX_TURNS_PER_TASK', 25, 5, 100);
+  const agentOpsTimeoutMs = intIn('AGENT_OPS_TIMEOUT_MS', 900_000, 60_000, 3_600_000);
+  const agentOpsPollMs = intIn(
+    'AGENT_OPS_WORKER_POLL_MS',
+    nodeEnv === 'test' ? 0 : 2000,
+    0,
+    60_000,
+  );
 
   if (errors.length > 0) {
     throw new Error(`Invalid environment configuration:\n - ${errors.join('\n - ')}`);
@@ -205,5 +246,12 @@ export function validateEnv(raw: Record<string, unknown>): Env {
     BUILDER_SOURCE_DIR: builderSourceDir,
     BUILDER_MAX_COST_USD: builderMaxCost,
     BUILDER_MAX_TURNS: builderMaxTurns,
+    AGENT_OPS_ENABLED: agentOpsEnabled as boolean,
+    AGENT_OPS_MAX_COST_USD: agentOpsMaxCost,
+    AGENT_OPS_DAILY_BUDGET_USD: agentOpsDailyBudget,
+    AGENT_OPS_MAX_TASKS: agentOpsMaxTasks,
+    AGENT_OPS_MAX_TURNS_PER_TASK: agentOpsMaxTurns,
+    AGENT_OPS_TIMEOUT_MS: agentOpsTimeoutMs,
+    AGENT_OPS_WORKER_POLL_MS: agentOpsPollMs,
   };
 }

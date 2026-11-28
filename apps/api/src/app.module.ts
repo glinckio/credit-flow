@@ -14,6 +14,7 @@ import { PrismaModule } from './infra/prisma/prisma.module.js';
 import { StorageModule } from './infra/storage/storage.module.js';
 import { AiAnalysisModule } from './modules/ai-analysis/ai-analysis.module.js';
 import { BuilderModule } from './modules/builder/builder.module.js';
+import { AgentOpsModule } from './modules/agent-ops/agent-ops.module.js';
 import { AnalysisModule } from './modules/analysis/analysis.module.js';
 import { AuditModule } from './modules/audit/audit.module.js';
 import { AccessGuard } from './modules/auth/access.guard.js';
@@ -67,6 +68,7 @@ import { UsersModule } from './modules/users/users.module.js';
     AnalysisModule,
     AiAnalysisModule,
     BuilderModule,
+    AgentOpsModule,
     DashboardModule,
     HealthModule,
   ],

@@ -17,6 +17,16 @@ const lazy = {
   audit: () => import('@/features/audit/AuditPage').then((m) => ({ Component: m.AuditPage })),
   insights: () =>
     import('@/features/builder/InsightsPage').then((m) => ({ Component: m.InsightsPage })),
+  agenticOps: () =>
+    import('@/features/agent-ops/AgenticOpsPage').then((m) => ({ Component: m.AgenticOpsPage })),
+  agentRequest: () =>
+    import('@/features/agent-ops/AgentRequestPage').then((m) => ({
+      Component: m.AgentRequestPage,
+    })),
+  agentRecommendations: () =>
+    import('@/features/agent-ops/RecommendationsPage').then((m) => ({
+      Component: m.RecommendationsPage,
+    })),
   aiMetrics: () =>
     import('@/features/ai-analysis/AiMetricsPage').then((m) => ({ Component: m.AiMetricsPage })),
   login: () => import('@/features/auth/LoginPage').then((m) => ({ Component: m.LoginPage })),
@@ -127,6 +137,15 @@ export const routes: RouteObject[] = [
             path: '/admin/insights',
             element: <RequirePermission permission={Permission.BUILDER_MANAGE} />,
             children: [{ index: true, lazy: lazy.insights }],
+          },
+          {
+            path: '/admin/agentic',
+            element: <RequirePermission permission={Permission.AGENT_OPS_READ} />,
+            children: [
+              { index: true, lazy: lazy.agenticOps },
+              { path: 'solicitacoes/:id', lazy: lazy.agentRequest },
+              { path: 'recomendacoes', lazy: lazy.agentRecommendations },
+            ],
           },
           { path: '*', element: <NotFoundPage /> },
         ],
