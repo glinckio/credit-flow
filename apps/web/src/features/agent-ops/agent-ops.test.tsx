@@ -63,6 +63,7 @@ const finding: AgentFindingView = {
   decidedBy: null,
   decidedAt: null,
   createdAt: '2026-11-28T12:05:00Z',
+  recurrenceCount: 2,
 };
 
 const detail: AgentRequestDetail = {
@@ -79,6 +80,7 @@ const detail: AgentRequestDetail = {
   findingCount: 1,
   errorCode: null,
   cancelRequested: false,
+  parentFinding: null,
   queuedAt: '2026-11-28T12:00:00Z',
   startedAt: '2026-11-28T12:00:01Z',
   finishedAt: '2026-11-28T12:06:01Z',
@@ -128,6 +130,21 @@ const detail: AgentRequestDetail = {
     },
   ],
   findings: [finding],
+  comparison: {
+    previousRequestId: 'r0',
+    newCount: 1,
+    recurring: [
+      {
+        id: 'f0',
+        requestId: 'r0',
+        ref: 'F4',
+        title: 'Lease sem renovação',
+        severity: 'MEDIUM',
+        decision: 'APPROVED',
+      },
+    ],
+    notSeenAgain: [],
+  },
 };
 
 type Call = { method: string; url: string; body: unknown };
@@ -167,8 +184,23 @@ function open(path: string, opts: { available?: boolean; role?: 'ADMIN' | 'ANALY
           202,
         );
       if (url.endsWith('/agent-ops/requests')) return jsonResponse([detail]);
-      if (url.endsWith('/agent-ops/requests/r1') || url.endsWith('/agent-ops/requests/r2'))
-        return jsonResponse(detail);
+      if (url.endsWith('/agent-ops/requests/r2'))
+        return jsonResponse({
+          ...detail,
+          id: 'r2',
+          parentFinding: { id: 'f1', requestId: 'r1', ref: 'F1', title: finding.title },
+        });
+      if (url.endsWith('/agent-ops/requests/r1')) return jsonResponse(detail);
+      if (url.endsWith('/agent-ops/findings/f1/investigate') && method === 'POST')
+        return jsonResponse(
+          {
+            ...detail,
+            id: 'r2',
+            status: 'QUEUED',
+            parentFinding: { id: 'f1', requestId: 'r1', ref: 'F1', title: finding.title },
+          },
+          202,
+        );
       if (url.endsWith('/agent-ops/findings/f1') && method === 'PATCH')
         return jsonResponse({ ...finding, decision: 'APPROVED' });
       if (url.includes('/agent-ops/findings')) return jsonResponse([finding]);
@@ -269,5 +301,47 @@ describe('Agentic Operations — recommendations', () => {
         calls.some((c) => c.url === '/api/v1/agent-ops/findings?decision=PENDING&severity=HIGH'),
       ).toBe(true),
     );
+  });
+});
+
+describe('Agentic Operations — follow-ups and comparison (Phase 4)', () => {
+  it('shows recurrences and the comparison with the previous execution', async () => {
+    open('/admin/agentic/solicitacoes/r1');
+    const comparison = await screen.findByTestId('comparison');
+    expect(comparison).toHaveTextContent('1 novo(s) · 1 reapareceu(ram)');
+    expect(comparison).toHaveTextContent('F4 Lease sem renovação (aprovada)');
+    expect(screen.getByTestId('finding-F1')).toHaveTextContent('Reapareceu em 2 análises');
+  });
+
+  it('deepens a finding only after confirming, sending the optional question', async () => {
+    const calls = open('/admin/agentic/recomendacoes');
+    const card = await screen.findByTestId('finding-F1');
+    await userEvent.click(within(card).getByRole('button', { name: /Investigar mais/ }));
+    const dialog = await screen.findByRole('dialog');
+    await userEvent.type(
+      within(dialog).getByLabelText('Pergunta para o aprofundamento'),
+      'Qual o pior caso?',
+    );
+    expect(calls.some((c) => c.url.endsWith('/investigate'))).toBe(false);
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Confirmar' }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.url.endsWith('/investigate'))).toMatchObject({
+        method: 'POST',
+        body: { question: 'Qual o pior caso?' },
+      }),
+    );
+    expect(await screen.findByText('Aprofundamento do achado F1')).toBeInTheDocument();
+  });
+
+  it('hides "Investigar mais" without the request permission', async () => {
+    renderApp('/admin/agentic/recomendacoes', {
+      user: makeUser('ADMIN', { permissions: ['agent_ops.read', 'agent_ops.review'] as never }),
+      fetch: (url) =>
+        url.includes('/agent-ops/findings')
+          ? jsonResponse([finding])
+          : jsonResponse({ type: '/problems/x', title: 'x', status: 404 }, 404),
+    });
+    const card = await screen.findByTestId('finding-F1');
+    expect(within(card).queryByRole('button', { name: /Investigar mais/ })).toBeNull();
   });
 });

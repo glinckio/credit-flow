@@ -210,6 +210,8 @@ export interface AgentRequestSummary {
   findingCount: number;
   errorCode: string | null;
   cancelRequested: boolean;
+  /** "Investigar mais" (Phase 4): the finding this request deepens. */
+  parentFinding: { id: string; requestId: string; ref: string; title: string } | null;
   queuedAt: string;
   startedAt: string | null;
   finishedAt: string | null;
@@ -263,6 +265,8 @@ export interface AgentFindingView {
   decidedBy: { id: string; name: string } | null;
   decidedAt: string | null;
   createdAt: string;
+  /** Later requests in which an agent found this again (refused as duplicate). */
+  recurrenceCount: number;
 }
 
 export type PlanHorizon = 'NOW' | 'NEXT' | 'LATER';
@@ -291,7 +295,36 @@ export interface AgentRequestDetail extends AgentRequestSummary {
   report: AgentReport | null;
   tasks: AgentTaskView[];
   findings: AgentFindingView[];
+  /** Comparison with earlier executions (Phase 4); null while running. */
+  comparison: AgentRunComparison | null;
 }
+
+/** Earlier finding referenced by a comparison. */
+export interface EarlierFindingRef {
+  id: string;
+  requestId: string;
+  ref: string;
+  title: string;
+  severity: AgentFindingSeverity;
+  decision: RecommendationDecision;
+}
+
+export interface AgentRunComparison {
+  /** Latest earlier regular request that finished with findings, if any. */
+  previousRequestId: string | null;
+  /** Findings recorded for the first time in this request. */
+  newCount: number;
+  /** Earlier findings an agent found again here (still present). */
+  recurring: EarlierFindingRef[];
+  /**
+   * Findings of the previous request by agents that also ran here, neither
+   * recorded nor found again. Not proof of a fix: the agent may just not
+   * have looked there.
+   */
+  notSeenAgain: EarlierFindingRef[];
+}
+
+export const AGENT_FOLLOW_UP_QUESTION_MAX = 500;
 
 export interface AgentOpsOverview {
   requests30d: number;

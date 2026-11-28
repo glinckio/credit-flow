@@ -142,6 +142,32 @@ export function deterministicPlan(
   };
 }
 
+/**
+ * "Investigar mais" (Phase 4): one task for the specialist that recorded the
+ * finding (architecture if it no longer exists), with a fixed objective. The
+ * admin's question travels in the request text, screened like any request.
+ */
+export function followUpPlan(
+  parent: { ref: string; title: string; agentKey: string },
+  catalogue: readonly AgentDefinition[],
+): Plan {
+  const agent = catalogue.find((a) => a.key === parent.agentKey) ?? catalogue[0]!;
+  return {
+    source: 'DETERMINISTIC',
+    summary: `Aprofundamento do achado ${parent.ref} pelo especialista de ${agent.name.toLowerCase()} (sem chamada de planejamento).`,
+    tasks: [
+      {
+        agentKey: agent.key,
+        objective:
+          `Aprofunde o achado ${parent.ref} ("${parent.title.replace(/\s+/g, ' ').slice(0, 120)}"): confirme ou refute com evidência no código e nos dados agregados, delimite o impacto e detalhe a correção (arquivos, passos, testes, riscos). Registre o resultado como novo achado com título começando por "Aprofundamento:".`.slice(
+            0,
+            AGENT_OPS_LIMITS.objectiveMax,
+          ),
+      },
+    ],
+  };
+}
+
 // ──────────────────────────── consolidation ────────────────────────────
 
 export interface FindingForReport {

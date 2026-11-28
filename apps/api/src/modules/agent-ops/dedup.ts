@@ -7,6 +7,8 @@
  */
 
 export interface DedupCandidate {
+  /** Database id (earlier findings), to record a recurrence. */
+  id?: string;
   ref: string;
   title: string;
   files: string[];

@@ -309,6 +309,91 @@ describe('agentic operations (integration)', () => {
     );
   });
 
+  it('deepens a finding with its specialist, without a planner call ("Investigar mais")', async () => {
+    const admin = await signedIn(t, Role.ADMIN);
+    const first = (
+      await admin.http.post('/api/v1/agent-ops/requests', { prompt: PROMPT }).expect(202)
+    ).body;
+    await t.app.get(AgentOpsWorker).runOnce();
+    const f1 = (await admin.http.get(`/api/v1/agent-ops/requests/${first.id}`).expect(200)).body
+      .findings[0];
+    calls.length = 0;
+    script = (p) =>
+      kind(p) === 'segurança'
+        ? [
+            tool(
+              'submit_finding',
+              finding({ title: 'Aprofundamento: regex do modelo pode travar o event loop' }),
+            ),
+            done('Confirmado.'),
+          ][turn(p)]!
+        : happyScript()(p);
+
+    await admin.http
+      .post(`/api/v1/agent-ops/findings/${f1.id}/investigate`, { question: 'Qual o pior caso?' })
+      .expect(202);
+    // Same governance: one active request at a time.
+    await admin.http.post(`/api/v1/agent-ops/findings/${f1.id}/investigate`, {}).expect(409);
+    await t.app.get(AgentOpsWorker).runOnce();
+
+    const list = (await admin.http.get('/api/v1/agent-ops/requests').expect(200)).body;
+    const followUp = (await admin.http.get(`/api/v1/agent-ops/requests/${list[0].id}`).expect(200))
+      .body;
+    expect(followUp).toMatchObject({
+      status: 'SUCCEEDED',
+      planSource: 'DETERMINISTIC',
+      parentFinding: { id: f1.id, ref: 'F1', requestId: first.id },
+      tasks: [{ agentKey: 'security' }],
+      findings: [{ ref: 'F1', title: 'Aprofundamento: regex do modelo pode travar o event loop' }],
+    });
+    expect(followUp.prompt).toContain('Pergunta do administrador: Qual o pior caso?');
+    expect(calls.some((c) => kind(c) === 'plan')).toBe(false);
+    const task = calls.find((c) => kind(c) === 'segurança')!;
+    expect(String(task.messages[0]!.content)).toContain('<achado_origem>');
+    expect(String(task.messages[0]!.content)).toContain(f1.title);
+  });
+
+  it('compares with the previous execution: new, found again and not seen again', async () => {
+    const admin = await signedIn(t, Role.ADMIN);
+    const first = (
+      await admin.http.post('/api/v1/agent-ops/requests', { prompt: PROMPT }).expect(202)
+    ).body;
+    await t.app.get(AgentOpsWorker).runOnce();
+    const [f1, f2] = (await admin.http.get(`/api/v1/agent-ops/requests/${first.id}`).expect(200))
+      .body.findings;
+    await admin.http
+      .patch(`/api/v1/agent-ops/findings/${f1.id}`, { decision: 'APPROVED' })
+      .expect(200);
+
+    // Second run: security finds F1 again; performance finds nothing.
+    const happy = happyScript();
+    script = (p) =>
+      kind(p) === 'segurança'
+        ? [tool('submit_finding', finding()), done('O problema continua.')][turn(p)]!
+        : kind(p) === 'desempenho'
+          ? done('Nada novo.')
+          : happy(p);
+    const second = (
+      await admin.http.post('/api/v1/agent-ops/requests', { prompt: PROMPT }).expect(202)
+    ).body;
+    await t.app.get(AgentOpsWorker).runOnce();
+
+    const d = (await admin.http.get(`/api/v1/agent-ops/requests/${second.id}`).expect(200)).body;
+    // Finding known problems again is a result, not a failure.
+    expect(d.status).toBe('SUCCEEDED');
+    expect(d.comparison).toEqual({
+      previousRequestId: first.id,
+      newCount: 0,
+      recurring: [expect.objectContaining({ id: f1.id, ref: 'F1', decision: 'APPROVED' })],
+      notSeenAgain: [expect.objectContaining({ id: f2.id, ref: 'F2' })],
+    });
+    const approved = (
+      await admin.http.get('/api/v1/agent-ops/findings?decision=APPROVED').expect(200)
+    ).body;
+    expect(approved[0]).toMatchObject({ id: f1.id, recurrenceCount: 1 });
+    await expect(t.prisma.agentFindingRecurrence.deleteMany()).rejects.toThrow();
+  });
+
   it('is admin-only', async () => {
     const analyst = await signedIn(t, Role.ANALYST, { canDecide: true });
     const operator = await signedIn(t, Role.OPERATOR, { canDecide: true });

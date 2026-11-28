@@ -26,6 +26,7 @@ const DECISIONS = Object.keys(RECOMMENDATION_DECISION_LABELS) as RecommendationD
 export function RecommendationsPage() {
   const { data: me } = useCurrentUser();
   const canReview = me?.permissions.includes(Permission.AGENT_OPS_REVIEW) ?? false;
+  const canRequest = me?.permissions.includes(Permission.AGENT_OPS_REQUEST) ?? false;
   const [decision, setDecision] = useState<RecommendationDecision | 'ALL'>('PENDING');
   const [severity, setSeverity] = useState<string>('ALL');
 
@@ -97,7 +98,13 @@ export function RecommendationsPage() {
         ) : (
           <ul className="space-y-3">
             {findings.data.map((f) => (
-              <FindingCard key={f.id} finding={f} canReview={canReview} showRequestLink />
+              <FindingCard
+                key={f.id}
+                finding={f}
+                canReview={canReview}
+                canRequest={canRequest}
+                showRequestLink
+              />
             ))}
           </ul>
         )}

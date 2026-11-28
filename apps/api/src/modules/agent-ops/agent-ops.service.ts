@@ -8,6 +8,7 @@ import {
   type AgentReport,
   type AgentRequestDetail,
   type AgentRequestSummary,
+  type AgentRunComparison,
   type RecommendationDecision,
   SEVERITY_ORDER,
   isActiveAgentRequest,
@@ -44,11 +45,13 @@ const summarySelect = {
   finishedAt: true,
   requestedBy: { select: { id: true, name: true } },
   _count: { select: { tasks: true, findings: true } },
+  parentFinding: { select: { id: true, requestId: true, ref: true, title: true } },
 } satisfies Prisma.AgentRequestSelect;
 type SummaryRow = Prisma.AgentRequestGetPayload<{ select: typeof summarySelect }>;
 
 const findingInclude = {
   decidedBy: { select: { id: true, name: true } },
+  _count: { select: { recurrences: true } },
 } satisfies Prisma.AgentFindingInclude;
 type FindingRow = Prisma.AgentFindingGetPayload<{ include: typeof findingInclude }>;
 
@@ -98,7 +101,37 @@ export class AgentOpsService {
     };
   }
 
-  async create(actor: AuthUser, rawPrompt: string): Promise<AgentRequestDetail> {
+  create(actor: AuthUser, rawPrompt: string): Promise<AgentRequestDetail> {
+    return this.enqueue(actor, rawPrompt, null);
+  }
+
+  /**
+   * "Investigar mais" (Phase 4): a new request that deepens one finding with
+   * the specialist that recorded it. Same governance as any request (screened
+   * text, ceilings, one active at a time); the admin may add a question.
+   */
+  async investigate(
+    actor: AuthUser,
+    findingId: string,
+    question?: string,
+  ): Promise<AgentRequestDetail> {
+    const finding = await this.prisma.agentFinding.findUnique({ where: { id: findingId } });
+    if (!finding) throw Problems.notFound('Recomendação');
+    const q = question?.trim();
+    const text = [
+      `Investigar mais o achado ${finding.ref} ("${finding.title}").`,
+      q ? `Pergunta do administrador: ${q}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    return this.enqueue(actor, text, finding.id);
+  }
+
+  private async enqueue(
+    actor: AuthUser,
+    rawPrompt: string,
+    parentFindingId: string | null,
+  ): Promise<AgentRequestDetail> {
     const { available, reason } = this.settings.view();
     if (!available)
       throw new AppException(
@@ -136,6 +169,7 @@ export class AgentOpsService {
           data: {
             prompt: screened.text,
             requestedById: actor.id,
+            parentFindingId,
             model: l.model,
             maxCostUsd: new Prisma.Decimal(l.maxCostUsd.toFixed(6)),
             maxTasks: l.maxTasks,
@@ -154,6 +188,7 @@ export class AgentOpsService {
             maxCostUsd: l.maxCostUsd,
             maxTasks: l.maxTasks,
             promptChars: screened.text.length,
+            parentFindingId,
           },
         });
         return req.id;
@@ -229,6 +264,7 @@ export class AgentOpsService {
       },
     });
     if (!row) throw Problems.notFound('Solicitação');
+    const comparison = isActiveAgentRequest(row.status) ? null : await this.compare(row);
     return {
       ...toSummary(row),
       planSource: (row.planSource as AgentRequestDetail['planSource']) ?? null,
@@ -261,6 +297,61 @@ export class AgentOpsService {
         })),
       })),
       findings: sortFindings(row.findings.map(toFinding)),
+      comparison,
+    };
+  }
+
+  /**
+   * Comparison with earlier executions (Phase 4). New = recorded here (the
+   * duplicate check guarantees they are new); recurring = earlier findings an
+   * agent found again here; not seen again = findings of the previous regular
+   * request, by agents that also ran here, neither recorded nor found again.
+   */
+  private async compare(row: {
+    id: string;
+    queuedAt: Date;
+    tasks: Array<{ agentKey: string; status: string }>;
+    findings: unknown[];
+  }): Promise<AgentRunComparison> {
+    const earlierRef = {
+      id: true,
+      requestId: true,
+      ref: true,
+      title: true,
+      severity: true,
+      decision: true,
+    } as const;
+    const [recurrences, previous] = await Promise.all([
+      this.prisma.agentFindingRecurrence.findMany({
+        where: { requestId: row.id },
+        orderBy: { id: 'asc' },
+        select: { finding: { select: earlierRef } },
+      }),
+      this.prisma.agentRequest.findFirst({
+        where: {
+          id: { not: row.id },
+          parentFindingId: null,
+          queuedAt: { lt: row.queuedAt },
+          status: { in: ['SUCCEEDED', 'PARTIAL', 'CANCELLED'] },
+          findings: { some: {} },
+        },
+        orderBy: { queuedAt: 'desc' },
+        select: { id: true, findings: { select: { ...earlierRef, agentKey: true } } },
+      }),
+    ]);
+    const recurring = recurrences.map((r) => r.finding);
+    const seen = new Set(recurring.map((f) => f.id));
+    const ranHere = new Set(
+      row.tasks.filter((t) => t.status === 'SUCCEEDED').map((t) => t.agentKey),
+    );
+    const notSeenAgain = (previous?.findings ?? [])
+      .filter((f) => ranHere.has(f.agentKey) && !seen.has(f.id))
+      .map(({ agentKey: _a, ...f }) => f);
+    return {
+      previousRequestId: previous?.id ?? null,
+      newCount: row.findings.length,
+      recurring,
+      notSeenAgain,
     };
   }
 
@@ -389,6 +480,7 @@ function toSummary(r: SummaryRow): AgentRequestSummary {
     findingCount: r._count.findings,
     errorCode: r.errorCode,
     cancelRequested: r.cancelRequestedAt !== null,
+    parentFinding: r.parentFinding,
     queuedAt: r.queuedAt.toISOString(),
     startedAt: iso(r.startedAt),
     finishedAt: iso(r.finishedAt),
@@ -415,6 +507,7 @@ function toFinding(f: FindingRow): AgentFindingView {
     decidedBy: f.decidedBy,
     decidedAt: iso(f.decidedAt),
     createdAt: f.createdAt.toISOString(),
+    recurrenceCount: f._count.recurrences,
   };
 }
 

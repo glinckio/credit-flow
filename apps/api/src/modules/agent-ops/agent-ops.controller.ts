@@ -10,6 +10,7 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import {
+  AGENT_FOLLOW_UP_QUESTION_MAX,
   AGENT_OPS_LIMITS,
   AgentFindingSeverity,
   Permission,
@@ -52,6 +53,19 @@ export class DecideFindingDto {
     message: `note aceita até ${AGENT_OPS_LIMITS.decisionNote} caracteres`,
   })
   note?: string;
+}
+
+export class InvestigateFindingDto {
+  @ApiPropertyOptional({
+    maxLength: AGENT_FOLLOW_UP_QUESTION_MAX,
+    description: 'Pergunta opcional para orientar o aprofundamento (sem dados de clientes).',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(AGENT_FOLLOW_UP_QUESTION_MAX, {
+    message: `question aceita até ${AGENT_FOLLOW_UP_QUESTION_MAX} caracteres`,
+  })
+  question?: string;
 }
 
 export class ListFindingsQueryDto {
@@ -150,6 +164,24 @@ export class AgentOpsController {
   @ApiOperation({ summary: 'Recomendações de todas as solicitações, mais severas primeiro' })
   findings(@Query() q: ListFindingsQueryDto) {
     return this.service.listFindings(q);
+  }
+
+  @Post('findings/:id/investigate')
+  @HttpCode(202)
+  @RequirePermissions(Permission.AGENT_OPS_REQUEST)
+  @ApiOperation({
+    summary: 'Investigar mais: nova solicitação que aprofunda este achado (tem custo)',
+    description:
+      'Um especialista (o que registrou o achado) confirma ou refuta, delimita o impacto e detalha a correção. Mesmos limites de qualquer solicitação.',
+  })
+  @ApiAcceptedResponse({ description: 'Solicitação na fila.' })
+  @ApiConflictResponse({ description: '`agent-request-in-progress` ou `agent-ops-daily-budget`.' })
+  investigate(
+    @CurrentUser() actor: AuthUser,
+    @Param('id', new UuidParamPipe('Recomendação')) id: string,
+    @Body() dto: InvestigateFindingDto,
+  ) {
+    return this.service.investigate(actor, id, dto.question);
   }
 
   @Patch('findings/:id')

@@ -1,5 +1,8 @@
 import {
   type AgentRequestDetail,
+  type AgentRunComparison,
+  type EarlierFindingRef,
+  RECOMMENDATION_DECISION_LABELS,
   type AgentTaskView,
   PLAN_EFFORT_LABELS,
   PLAN_HORIZON_LABELS,
@@ -131,6 +134,20 @@ export function AgentRequestPage() {
           </CardContent>
         </Card>
 
+        {r.parentFinding && (
+          <Alert variant="info" title={`Aprofundamento do achado ${r.parentFinding.ref}`}>
+            {r.parentFinding.title} ·{' '}
+            <Link
+              to={`/admin/agentic/solicitacoes/${r.parentFinding.requestId}`}
+              className="text-primary underline-offset-4 hover:underline"
+            >
+              ver solicitação de origem
+            </Link>
+          </Alert>
+        )}
+
+        {r.comparison && <ComparisonCard comparison={r.comparison} />}
+
         {r.report && (
           <Card>
             <CardHeader>
@@ -188,7 +205,13 @@ export function AgentRequestPage() {
           ) : (
             <ul className="space-y-3">
               {r.findings.map((f) => (
-                <FindingCard key={f.id} finding={f} canReview={canReview} anchor />
+                <FindingCard
+                  key={f.id}
+                  finding={f}
+                  canReview={canReview}
+                  canRequest={canRequest}
+                  anchor
+                />
               ))}
             </ul>
           )}
@@ -245,5 +268,72 @@ function TaskItem({ task: t }: { task: AgentTaskView }) {
         </details>
       )}
     </li>
+  );
+}
+
+function EarlierList({ items }: { items: EarlierFindingRef[] }) {
+  return (
+    <ul className="mt-1 space-y-1 text-sm">
+      {items.map((f) => (
+        <li key={f.id}>
+          <Link
+            to={`/admin/agentic/solicitacoes/${f.requestId}`}
+            className="font-mono text-xs text-primary underline-offset-4 hover:underline"
+          >
+            {f.ref}
+          </Link>{' '}
+          {f.title}{' '}
+          <span className="text-xs text-muted-foreground">
+            ({RECOMMENDATION_DECISION_LABELS[f.decision].toLowerCase()})
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Comparison with earlier executions (Phase 4). */
+function ComparisonCard({ comparison: c }: { comparison: AgentRunComparison }) {
+  return (
+    <Card data-testid="comparison">
+      <CardHeader>
+        <CardTitle>Comparação com análises anteriores</CardTitle>
+        <CardDescription>
+          Reapareceu: um agente encontrou de novo um achado já registrado (o problema continua). Não
+          reapareceu: achado da execução anterior, de um especialista que rodou aqui, que não foi
+          visto de novo — não prova que foi corrigido.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm">
+        <p>
+          <strong>{c.newCount}</strong> novo(s) · <strong>{c.recurring.length}</strong>{' '}
+          reapareceu(ram)
+          {c.previousRequestId && (
+            <>
+              {' '}
+              · <strong>{c.notSeenAgain.length}</strong> não reapareceu(ram) desde a{' '}
+              <Link
+                to={`/admin/agentic/solicitacoes/${c.previousRequestId}`}
+                className="text-primary underline-offset-4 hover:underline"
+              >
+                execução anterior
+              </Link>
+            </>
+          )}
+        </p>
+        {c.recurring.length > 0 && (
+          <div>
+            <p className="font-medium">Reapareceram</p>
+            <EarlierList items={c.recurring} />
+          </div>
+        )}
+        {c.notSeenAgain.length > 0 && (
+          <div>
+            <p className="font-medium">Não reapareceram</p>
+            <EarlierList items={c.notSeenAgain} />
+          </div>
+        )}
+      </CardContent>
+    </Card>
   );
 }

@@ -8,6 +8,7 @@ import {
   type FindingForReport,
   deterministicPlan,
   deterministicReport,
+  followUpPlan,
   planSchema,
   validatePlan,
   validateReport,
@@ -332,5 +333,24 @@ describe('duplicate findings', () => {
         known,
       ),
     ).toBeNull();
+  });
+});
+
+describe('follow-up plan (Phase 4)', () => {
+  it('gives the finding to the specialist that recorded it, with a bounded objective', () => {
+    const plan = followUpPlan(
+      { ref: 'F7', title: 'Lease\nsem renovação', agentKey: 'performance' },
+      AGENT_REGISTRY,
+    );
+    expect(plan).toMatchObject({ source: 'DETERMINISTIC', tasks: [{ agentKey: 'performance' }] });
+    expect(plan.tasks[0]!.objective).toContain('F7 ("Lease sem renovação")');
+    expect(plan.tasks[0]!.objective.length).toBeLessThanOrEqual(600);
+  });
+
+  it('falls back to the first specialist when the original agent no longer exists', () => {
+    expect(
+      followUpPlan({ ref: 'F1', title: 't', agentKey: 'retired' }, AGENT_REGISTRY).tasks[0]!
+        .agentKey,
+    ).toBe('architecture');
   });
 });

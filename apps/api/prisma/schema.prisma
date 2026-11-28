@@ -634,9 +634,13 @@ model AgentRequest {
   queuedAt            DateTime           @default(now()) @map("queued_at") @db.Timestamptz(3)
   startedAt           DateTime?          @map("started_at") @db.Timestamptz(3)
   finishedAt          DateTime?          @map("finished_at") @db.Timestamptz(3)
+  /// "Investigar mais" (Phase 4): the finding this request deepens; null for a regular request.
+  parentFindingId     String?            @map("parent_finding_id") @db.Uuid
 
-  requestedBy       User           @relation("AgentRequestRequestedBy", fields: [requestedById], references: [id], onDelete: Restrict)
-  cancelRequestedBy User?          @relation("AgentRequestCancelledBy", fields: [cancelRequestedById], references: [id], onDelete: Restrict)
+  parentFinding     AgentFinding?            @relation("AgentRequestParentFinding", fields: [parentFindingId], references: [id], onDelete: Restrict)
+  recurrences       AgentFindingRecurrence[]
+  requestedBy       User                     @relation("AgentRequestRequestedBy", fields: [requestedById], references: [id], onDelete: Restrict)
+  cancelRequestedBy User?                    @relation("AgentRequestCancelledBy", fields: [cancelRequestedById], references: [id], onDelete: Restrict)
   tasks             AgentTask[]
   findings          AgentFinding[]
 
@@ -665,9 +669,10 @@ model AgentTask {
   startedAt    DateTime?       @map("started_at") @db.Timestamptz(3)
   finishedAt   DateTime?       @map("finished_at") @db.Timestamptz(3)
 
-  request   AgentRequest    @relation(fields: [requestId], references: [id], onDelete: Restrict)
-  toolCalls AgentToolCall[]
-  findings  AgentFinding[]
+  request     AgentRequest             @relation(fields: [requestId], references: [id], onDelete: Restrict)
+  toolCalls   AgentToolCall[]
+  findings    AgentFinding[]
+  recurrences AgentFindingRecurrence[]
 
   @@unique([requestId, seq])
   @@map("agent_tasks")
@@ -713,13 +718,33 @@ model AgentFinding {
   decidedAt      DateTime?              @map("decided_at") @db.Timestamptz(3)
   createdAt      DateTime               @default(now()) @map("created_at") @db.Timestamptz(3)
 
-  request   AgentRequest @relation(fields: [requestId], references: [id], onDelete: Restrict)
-  task      AgentTask    @relation(fields: [taskId], references: [id], onDelete: Restrict)
-  decidedBy User?        @relation(fields: [decidedById], references: [id], onDelete: Restrict)
+  request     AgentRequest             @relation(fields: [requestId], references: [id], onDelete: Restrict)
+  task        AgentTask                @relation(fields: [taskId], references: [id], onDelete: Restrict)
+  decidedBy   User?                    @relation(fields: [decidedById], references: [id], onDelete: Restrict)
+  followUps   AgentRequest[]           @relation("AgentRequestParentFinding")
+  recurrences AgentFindingRecurrence[]
 
   @@unique([requestId, ref])
   @@index([decision, severity])
   @@map("agent_findings")
+}
+
+/// A later request found an earlier finding again (refused as duplicate): the
+/// problem is still there. Feeds the comparison between executions (Phase 4).
+model AgentFindingRecurrence {
+  id        BigInt   @id @default(autoincrement())
+  requestId String   @map("request_id") @db.Uuid
+  taskId    String   @map("task_id") @db.Uuid
+  findingId String   @map("finding_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  request AgentRequest @relation(fields: [requestId], references: [id], onDelete: Restrict)
+  task    AgentTask    @relation(fields: [taskId], references: [id], onDelete: Restrict)
+  finding AgentFinding @relation(fields: [findingId], references: [id], onDelete: Restrict)
+
+  @@unique([requestId, findingId])
+  @@index([findingId])
+  @@map("agent_finding_recurrences")
 }
 
 // ─────────────────────────────── Audit ───────────────────────────────

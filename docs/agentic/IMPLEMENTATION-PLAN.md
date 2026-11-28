@@ -209,12 +209,13 @@ flowchart TB
 - [x] Painel: catálogo distingue ferramentas de código (contorno) e de dados agregados (preenchido).
 - **Aceite:** ✅ teste de integração semeia cliente, CPF, e-mail, endereço, nome de arquivo, valores extraídos, comentário do analista, nota de decisão, descrição de achado e detalhe do relatório dos agentes — nenhum aparece nas saídas das ferramentas agregadas; ✅ duplicata recusada no fluxo do orquestrador; ✅ testes unitários de similaridade (acentos, palavras vazias, falsos positivos). Evals com modelo real de deduplicação: não feitos (exigem rodada paga).
 
-### Fase 4 — Investigação aprofundada e acompanhamento ⬜
+### Fase 4 — Investigação aprofundada e acompanhamento ✅ (agendamento ⏸️ D2)
 
-- "Investigar mais" a partir de um achado (tarefa de acompanhamento com objetivo derivado, mesmo governo de custo).
-- Execuções agendadas com orçamento mensal (só após D2).
-- Comparação entre execuções (achados novos, resolvidos, recorrentes).
-- **Aceite:** integração + web; limites mensais testados.
+- [x] **"Investigar mais"** (`POST /agent-ops/findings/:id/investigate`, pergunta opcional): nova solicitação ligada ao achado (`parent_finding_id`), executada pelo especialista que o registrou, **sem chamada de planejamento** (plano determinístico), com o achado de origem no contexto (marcado como dado). Mesmo governo: texto filtrado, tetos, uma ativa por vez, permissão `agent_ops.request`. O achado de origem não conta como duplicata do próprio aprofundamento.
+- [x] **Reaparições**: quando um agente encontra de novo um achado anterior (recusado como duplicata), grava-se `agent_finding_recurrences` (append-only). Uma execução que só reencontra problemas conhecidos termina com sucesso, não como `no-findings`.
+- [x] **Comparação entre execuções** no detalhe: novos · reapareceram (com a decisão humana) · não reapareceram desde a execução anterior (só de especialistas que rodaram de novo; explicitamente "não prova correção"). Cada recomendação mostra "Reapareceu em N análises" — sinal de que algo aprovado ainda não foi resolvido.
+- [ ] ⏸️ (D2) Execuções agendadas com orçamento mensal.
+- **Aceite:** ✅ integração (aprofundamento sem planejador, com contexto do achado, 409 com outra ativa; comparação com reaparição, não-reaparição e contagem; trigger append-only); ✅ web (confirmação antes de enviar, pergunta opcional, botão oculto sem permissão, card de comparação, selo de reaparições); ✅ unidade (plano de aprofundamento).
 
 ### Fase 5 — Propostas de implementação (sem executar) ⬜
 
@@ -366,3 +367,18 @@ Os totais da Fase 2 já descontam os testes removidos com o builder. Novos: help
 | `pnpm test`             | ✅ 519 (shared 286 · api 150 · web 83) |
 | `pnpm test:integration` | ✅ 147 (12 arquivos)                   |
 | `pnpm build`            | ✅                                     |
+
+### 28/11/2026 — Fase 4 (aprofundamento e comparação) ✅
+
+**Entregue:** migration `agent_ops_followups` (`agent_requests.parent_finding_id` + índice; tabela `agent_finding_recurrences` append-only); `followUpPlan`; contexto com o achado de origem; registro de reaparições na deduplicação; `GET /requests/:id` com `parentFinding` e `comparison`; `recurrenceCount` nos achados; endpoint de aprofundamento; botão "Investigar mais" (com confirmação de custo) e card de comparação na web. Migration aplicada no banco de dev sem perda (9 achados preservados).
+
+| Comando                 | Fase 4                                 |
+| ----------------------- | -------------------------------------- |
+| `pnpm typecheck`        | ✅                                     |
+| `pnpm lint`             | ✅                                     |
+| `pnpm format:check`     | ✅                                     |
+| `pnpm test`             | ✅ 524 (shared 286 · api 152 · web 86) |
+| `pnpm test:integration` | ✅ 149 (12 arquivos)                   |
+| `pnpm build`            | ✅                                     |
+
+**Próxima fase (5):** propostas de implementação **sem executar** — a partir de uma recomendação aprovada, um agente escreve a proposta de mudança (arquivos, passos, testes, riscos) como artefato; novo degrau "autorizar implementação" com permissão própria. Não depende de decisão sua para começar; a autorização em si continua humana.

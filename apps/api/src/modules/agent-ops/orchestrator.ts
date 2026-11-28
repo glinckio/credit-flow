@@ -19,6 +19,7 @@ import { type DedupCandidate, duplicateMessage, findDuplicate } from './dedup.js
 import {
   type FindingForReport,
   type Plan,
+  followUpPlan,
   REPORT_SYSTEM_PROMPT,
   deterministicPlan,
   deterministicReport,
@@ -51,7 +52,13 @@ import { type FindingDraft, buildTools, summarizeToolInput } from './tool-regist
 
 type Db = Pick<
   PrismaClient,
-  'agentRequest' | 'agentTask' | 'agentToolCall' | 'agentFinding' | 'auditEvent' | '$transaction'
+  | 'agentRequest'
+  | 'agentTask'
+  | 'agentToolCall'
+  | 'agentFinding'
+  | 'agentFindingRecurrence'
+  | 'auditEvent'
+  | '$transaction'
 >;
 
 export interface OrchestratorDeps {
@@ -84,7 +91,11 @@ const WRAP_UP_REMINDER =
 
 export async function orchestrate(deps: OrchestratorDeps, requestId: string): Promise<void> {
   const { db, client } = deps;
-  const req = await db.agentRequest.findUniqueOrThrow({ where: { id: requestId } });
+  const req = await db.agentRequest.findUniqueOrThrow({
+    where: { id: requestId },
+    include: { parentFinding: true },
+  });
+  const parent = req.parentFinding;
   const model = req.model;
   const maxCost = Number(req.maxCostUsd);
   const deadlineAt = (req.startedAt ?? new Date()).getTime() + req.timeoutMs;
@@ -137,38 +148,43 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
     }
 
     let plan: Plan;
-    const planCall = await structuredCall(client, {
-      model,
-      effort: 'low',
-      timeoutMs: deps.requestTimeoutMs,
-      signal: deps.signal,
-      maxTokens: 4000,
-      system: planSystemPrompt(AGENT_REGISTRY, req.maxTasks),
-      content: [{ type: 'text', text: planUserMessage(req.prompt) }],
-      schema: planSchema(AGENT_REGISTRY),
-    });
-    addUsage(
-      planCall.usage.inputTokens,
-      planCall.usage.outputTokens,
-      requestCostUsd(model, planCall.usage.inputTokens, planCall.usage.outputTokens),
-    );
-    if (planCall.kind === 'ok') {
-      const v = validatePlan(planCall.output, AGENT_REGISTRY, req.maxTasks);
-      plan = v.ok
-        ? v.plan
-        : deterministicPlan(
-            req.prompt,
-            AGENT_REGISTRY,
-            req.maxTasks,
-            `plano do modelo inválido: ${v.reason}`,
-          );
+    if (parent) {
+      // "Investigar mais": one task for the agent that found it, no planner call.
+      plan = followUpPlan(parent, AGENT_REGISTRY);
     } else {
-      plan = deterministicPlan(
-        req.prompt,
-        AGENT_REGISTRY,
-        req.maxTasks,
-        `falha do provedor: ${planCall.code}`,
+      const planCall = await structuredCall(client, {
+        model,
+        effort: 'low',
+        timeoutMs: deps.requestTimeoutMs,
+        signal: deps.signal,
+        maxTokens: 4000,
+        system: planSystemPrompt(AGENT_REGISTRY, req.maxTasks),
+        content: [{ type: 'text', text: planUserMessage(req.prompt) }],
+        schema: planSchema(AGENT_REGISTRY),
+      });
+      addUsage(
+        planCall.usage.inputTokens,
+        planCall.usage.outputTokens,
+        requestCostUsd(model, planCall.usage.inputTokens, planCall.usage.outputTokens),
       );
+      if (planCall.kind === 'ok') {
+        const v = validatePlan(planCall.output, AGENT_REGISTRY, req.maxTasks);
+        plan = v.ok
+          ? v.plan
+          : deterministicPlan(
+              req.prompt,
+              AGENT_REGISTRY,
+              req.maxTasks,
+              `plano do modelo inválido: ${v.reason}`,
+            );
+      } else {
+        plan = deterministicPlan(
+          req.prompt,
+          AGENT_REGISTRY,
+          req.maxTasks,
+          `falha do provedor: ${planCall.code}`,
+        );
+      }
     }
     await db.$transaction(async (tx) => {
       await tx.agentTask.createMany({
@@ -196,7 +212,7 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
       where: { requestId: { not: requestId } },
       orderBy: { createdAt: 'desc' },
       take: 300,
-      select: { ref: true, title: true, files: true, category: true, decision: true },
+      select: { id: true, ref: true, title: true, files: true, category: true, decision: true },
     });
     const titlesBy = (d: string) => earlier.filter((f) => f.decision === d).map((f) => f.title);
     const decided = {
@@ -204,7 +220,10 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
       deferred: titlesBy('DEFERRED'),
       rejected: titlesBy('REJECTED'),
     };
-    const known: DedupCandidate[] = earlier.map((f) => ({ ...f, sameRequest: false }));
+    // The deepened finding itself is not a duplicate of its own follow-up.
+    const known: DedupCandidate[] = earlier
+      .filter((f) => f.id !== parent?.id)
+      .map((f) => ({ ...f, sameRequest: false }));
     const reserve = reserveFor(maxCost);
     let cancelled = false;
 
@@ -240,7 +259,16 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
         count: () => taskFindings,
         submit: async (draft: FindingDraft) => {
           const dup = findDuplicate(draft, known);
-          if (dup) throw new Error(duplicateMessage(dup));
+          if (dup) {
+            // Seen again: the problem is still there (comparison between executions).
+            if (!dup.sameRequest && dup.id)
+              await db.agentFindingRecurrence.upsert({
+                where: { requestId_findingId: { requestId, findingId: dup.id } },
+                create: { requestId, taskId: task.id, findingId: dup.id },
+                update: {},
+              });
+            throw new Error(duplicateMessage(dup));
+          }
           const ref = `F${recorded.length + 1}`;
           await db.agentFinding.create({
             data: { ...draft, requestId, taskId: task.id, ref, agentKey: agent.key },
@@ -271,6 +299,7 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
             prompt: req.prompt,
             recorded,
             decided,
+            parent: parent ?? undefined,
           }),
           tools: buildTools(agent.tools, { repo, findings: sink, data: deps.data, requestId }),
           maxTurns: req.maxTurnsPerTask,
@@ -399,13 +428,15 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
 
     // ─────────────────────────────── outcome ───────────────────────────────
     const final = await db.agentTask.findMany({ where: { requestId } });
+    // Finding known problems again is a result too (comparison between executions).
+    const recurrences = await db.agentFindingRecurrence.count({ where: { requestId } });
     let status: AgentRequestStatus;
     let errorCode: string | null = null;
     if (shuttingDown()) {
       status = AgentRequestStatus.FAILED;
       errorCode = 'shutdown';
     } else if (cancelled || (await cancelRequested())) status = AgentRequestStatus.CANCELLED;
-    else if (findings.length === 0) {
+    else if (findings.length === 0 && recurrences === 0) {
       status = AgentRequestStatus.FAILED;
       errorCode = final.every((t) => t.errorCode === 'provider-error' || t.errorCode === 'refused')
         ? 'provider-error'

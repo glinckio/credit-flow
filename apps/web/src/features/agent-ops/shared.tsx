@@ -1,19 +1,23 @@
 import {
   AGENT_CATEGORY_LABELS,
   AGENT_SEVERITY_LABELS,
+  AGENT_FOLLOW_UP_QUESTION_MAX,
   type AgentFindingView,
+  type AgentRequestDetail,
   type AgentRequestStatus,
   RECOMMENDATION_DECISION_LABELS,
   type RecommendationDecision,
 } from '@creditflow/shared';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Check, Clock, RotateCcw, X } from 'lucide-react';
+import { Check, Clock, RotateCcw, Search, X } from 'lucide-react';
 import { useState } from 'react';
-import { Link } from 'react-router';
+import { Link, useNavigate } from 'react-router';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
+import { Alert } from '@/components/ui/alert';
+import { Dialog } from '@/components/ui/dialog';
+import { Input, Textarea } from '@/components/ui/input';
 import { api, errorMessage } from '@/lib/api';
 import { formatDateTime } from '@/lib/format';
 import { DECISION_VARIANT, REQUEST_STATUS, SEVERITY_VARIANT, agentOpsKeys } from './labels';
@@ -38,15 +42,34 @@ export function FindingCard({
   canReview,
   showRequestLink = false,
   anchor = false,
+  canRequest = false,
 }: {
   finding: AgentFindingView;
   canReview: boolean;
+  /** Shows "Investigar mais" (new paid request deepening this finding). */
+  canRequest?: boolean;
   showRequestLink?: boolean;
   /** Adds id="finding-F1" so the prioritized plan can link to it (one request per page). */
   anchor?: boolean;
 }) {
   const qc = useQueryClient();
+  const navigate = useNavigate();
   const [note, setNote] = useState('');
+  const [investigating, setInvestigating] = useState(false);
+  const [question, setQuestion] = useState('');
+  const investigate = useMutation({
+    mutationFn: () =>
+      api.post<AgentRequestDetail>(`/agent-ops/findings/${f.id}/investigate`, {
+        question: question.trim() || undefined,
+      }),
+    onSuccess: (req) => {
+      setInvestigating(false);
+      setQuestion('');
+      toast.success(`Aprofundamento de ${f.ref} enviado ao orquestrador.`);
+      void qc.invalidateQueries({ queryKey: agentOpsKeys.all });
+      void navigate(`/admin/agentic/solicitacoes/${req.id}`);
+    },
+  });
   const decide = useMutation({
     mutationFn: (decision: RecommendationDecision) =>
       api.patch<AgentFindingView>(`/agent-ops/findings/${f.id}`, {
@@ -75,6 +98,11 @@ export function FindingCard({
         <span className="text-xs text-muted-foreground">
           {f.area} · agente {f.agentKey}
         </span>
+        {f.recurrenceCount > 0 && (
+          <Badge variant="warning" title="Encontrado de novo em análises posteriores">
+            Reapareceu em {f.recurrenceCount} {f.recurrenceCount === 1 ? 'análise' : 'análises'}
+          </Badge>
+        )}
         <Badge variant={DECISION_VARIANT[f.decision]} className="ml-auto">
           {RECOMMENDATION_DECISION_LABELS[f.decision]}
         </Badge>
@@ -119,6 +147,44 @@ export function FindingCard({
           Ver solicitação de origem
         </Link>
       )}
+      {canRequest && (
+        <Button size="sm" variant="ghost" className="mt-2" onClick={() => setInvestigating(true)}>
+          <Search aria-hidden /> Investigar mais
+        </Button>
+      )}
+      <Dialog
+        open={investigating}
+        onOpenChange={(o) => {
+          if (!o) {
+            setInvestigating(false);
+            investigate.reset();
+          }
+        }}
+        title={`Investigar mais ${f.ref}?`}
+        description="O especialista que registrou o achado vai aprofundá-lo: confirmar ou refutar, delimitar o impacto e detalhar a correção. É uma nova solicitação, com os mesmos limites de custo; nada é alterado no código."
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setInvestigating(false)}>
+              Voltar
+            </Button>
+            <Button onClick={() => investigate.mutate()} loading={investigate.isPending}>
+              Confirmar
+            </Button>
+          </>
+        }
+      >
+        <Textarea
+          aria-label="Pergunta para o aprofundamento"
+          placeholder="Pergunta opcional (ex.: qual o pior caso? há teste cobrindo?)"
+          maxLength={AGENT_FOLLOW_UP_QUESTION_MAX}
+          rows={3}
+          value={question}
+          onChange={(e) => setQuestion(e.target.value)}
+        />
+        {investigate.isError && (
+          <Alert variant="destructive" className="mt-3" title={errorMessage(investigate.error)} />
+        )}
+      </Dialog>
       {canReview && (
         <div className="mt-3 flex flex-wrap items-center gap-2">
           {f.decision === 'PENDING' ? (
