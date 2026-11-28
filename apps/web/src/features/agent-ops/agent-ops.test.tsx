@@ -39,7 +39,7 @@ const agents: AgentDefinitionView[] = [
     name: 'Segurança',
     description: 'Procura falhas de autorização.',
     capabilities: ['RBAC'],
-    tools: ['list_dir', 'read_file', 'search_text', 'submit_finding'],
+    tools: ['read_file', 'get_ai_metrics', 'submit_finding'],
     version: 'security-v1',
   },
 ];
@@ -151,6 +151,16 @@ function open(path: string, opts: { available?: boolean; role?: 'ADMIN' | 'ANALY
         );
       if (url.endsWith('/agent-ops/overview')) return jsonResponse(overview);
       if (url.endsWith('/agent-ops/agents')) return jsonResponse(agents);
+      if (url.endsWith('/agent-ops/tools'))
+        return jsonResponse([
+          { name: 'read_file', access: 'read', dataClass: 'code', description: 'lê código' },
+          {
+            name: 'get_ai_metrics',
+            access: 'read',
+            dataClass: 'aggregate',
+            description: 'métricas',
+          },
+        ]);
       if (url.endsWith('/agent-ops/requests') && method === 'POST')
         return jsonResponse(
           { ...detail, id: 'r2', status: 'QUEUED', tasks: [], findings: [] },
@@ -176,7 +186,14 @@ describe('Agentic Operations — main page', () => {
     expect(within(table).getByText('Concluída')).toBeInTheDocument();
     expect(within(table).getByText('US$ 0.0310')).toBeInTheDocument();
     expect(within(table).getByText('6min 0s')).toBeInTheDocument();
-    expect(await screen.findByTestId('agent-security')).toHaveTextContent('submit_finding');
+    const agent = await screen.findByTestId('agent-security');
+    expect(agent).toHaveTextContent('submit_finding');
+    await waitFor(() =>
+      expect(within(agent).getByText('get_ai_metrics')).toHaveAttribute(
+        'data-data-class',
+        'aggregate',
+      ),
+    );
     expect(screen.getByText('1 alta · 1 média')).toBeInTheDocument();
   });
 

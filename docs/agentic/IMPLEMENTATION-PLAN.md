@@ -197,13 +197,17 @@ flowchart TB
 - [x] `structuredCall` movido para `src/common/ai/structured-call.ts` (tipos reexportados pelo pipeline de crédito; impressão digital dos requests do eval inalterada — gate verde).
 - **Aceite:** ✅ duas instâncias Nest no mesmo banco disputando a fila executam a solicitação uma única vez; ✅ renovação do lease (teste do helper com relógio falso); ✅ expurgo paralelo audita uma vez; ✅ desligamento no meio da execução; ✅ suíte completa verde (seção 9).
 
-### Fase 3 — Agentes com dados operacionais (somente agregados) ⬜
+### Fase 3 — Agentes com dados operacionais (somente agregados) ✅
 
 - **Depende de:** Fase 2.
-- Ferramentas read-only novas no Tool Registry: métricas agregadas de IA (`AiMetricsService`), taxa de feedback incorreto por assunto, resumo do último relatório dos agentes por papel, baseline do eval, achados/insights anteriores com decisão (deduplicação e aprendizado com rejeições).
-- Classificação de dados por ferramenta (`dataClass: code | aggregate`) e teste que proíbe ferramentas `personal`.
-- Deduplicação determinística de achados (título/arquivos vs. abertos).
-- **Aceite:** testes provando que nenhuma ferramenta retorna conteúdo de documento, nome, CPF/CNPJ, e-mail; evals offline de dedup.
+- [x] Classificação de dados por ferramenta (`dataClass: code | aggregate`; não existe classe "personal") e teste que exige uma classe permitida para toda ferramenta.
+- [x] Ferramentas read-only novas (`AgentDataService`): `get_ai_metrics` (mesmos agregados de "Métricas da IA": status, custo, latência, documentos, alertas de injeção, taxa de correção por assunto, versões), `get_agent_ops_stats` (por agente: tarefas, motivos de parada, turnos, custo, achados; decisões), `get_previous_findings` (título, severidade, categoria, arquivos e decisão humana — sem descrição, evidência nem nota), `get_role_agent_report` (último relatório dos agentes por papel: nomes das verificações e ok/falha, sem detalhes nem relatos).
+- [x] Ferramentas por agente: todos recebem `get_previous_findings`; segurança e desempenho, `get_ai_metrics`; qualidade, + relatório dos agentes por papel; operações, todas. Prompts `*-v3` (regra 11: usar os agregados como evidência e consultar achados anteriores).
+- [x] Contexto inclui títulos aprovados e adiados (não repetir), além dos rejeitados.
+- [x] Deduplicação determinística (`dedup.ts`): título parecido (Jaccard ≥ 0,6 com mesmo arquivo ou categoria, ou ≥ 0,85) com qualquer achado desta ou de análises anteriores é recusado; o agente recebe a referência e a decisão humana.
+- [x] Baseline do eval: já legível pelo `read_file` (`apps/api/evals/baseline.json`); sem ferramenta própria.
+- [x] Painel: catálogo distingue ferramentas de código (contorno) e de dados agregados (preenchido).
+- **Aceite:** ✅ teste de integração semeia cliente, CPF, e-mail, endereço, nome de arquivo, valores extraídos, comentário do analista, nota de decisão, descrição de achado e detalhe do relatório dos agentes — nenhum aparece nas saídas das ferramentas agregadas; ✅ duplicata recusada no fluxo do orquestrador; ✅ testes unitários de similaridade (acentos, palavras vazias, falsos positivos). Evals com modelo real de deduplicação: não feitos (exigem rodada paga).
 
 ### Fase 4 — Investigação aprofundada e acompanhamento ⬜
 
@@ -345,3 +349,20 @@ Pedido do produto: o Agentic Operations substitui os "Insights do Builder".
 Os totais da Fase 2 já descontam os testes removidos com o builder. Novos: helper de heartbeat/espera limitada, sinal de abortar e aviso de fim de turnos no loop, sandbox em `common/ai`, flag do expurgo; integração: expurgo paralelo, índice ↔ lista de status, duas instâncias disputando a fila, desligamento no meio da execução.
 
 **Próxima fase (3):** ferramentas read-only com dados agregados (métricas de IA, feedback, decisões anteriores dos achados — incluindo aprovadas e adiadas no contexto, para os agentes não repetirem), classificação de dados por ferramenta e deduplicação. Não depende de decisão do usuário.
+
+### 28/11/2026 — Fase 3 (dados operacionais agregados) ✅
+
+**Entregue:** `AgentDataService` (só agregados) + 4 ferramentas `aggregate`; classes de dados no Tool Registry; deduplicação determinística; contexto com aprovadas/adiadas/rejeitadas; prompts v3; catálogo no painel com a classe de cada ferramenta. `AiMetricsService` passou a ser exportado pelo módulo de IA (única dependência de domínio do Agentic Ops, só agregados).
+
+**Testes:** tabela abaixo.
+
+**Próxima fase (4):** "Investigar mais" a partir de um achado, comparação entre execuções e — se D2 for decidido — execuções agendadas com orçamento mensal. A parte sem agendamento não depende de decisão.
+
+| Comando                 | Fase 3                                 |
+| ----------------------- | -------------------------------------- |
+| `pnpm typecheck`        | ✅                                     |
+| `pnpm lint`             | ✅                                     |
+| `pnpm format:check`     | ✅                                     |
+| `pnpm test`             | ✅ 519 (shared 286 · api 150 · web 83) |
+| `pnpm test:integration` | ✅ 147 (12 arquivos)                   |
+| `pnpm build`            | ✅                                     |

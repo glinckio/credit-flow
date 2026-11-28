@@ -2,6 +2,7 @@ import {
   AGENT_OPS_LIMITS,
   AGENT_SEVERITY_LABELS,
   type AgentDefinitionView,
+  type AgentToolView,
   type AgentOpsConfigView,
   type AgentOpsOverview,
   type AgentRequestDetail,
@@ -62,6 +63,11 @@ export function AgenticOpsPage() {
     queryKey: agentOpsKeys.agents,
     queryFn: ({ signal }) => api.get<AgentDefinitionView[]>('/agent-ops/agents', { signal }),
   });
+  const tools = useQuery({
+    queryKey: agentOpsKeys.tools,
+    queryFn: ({ signal }) => api.get<AgentToolView[]>('/agent-ops/tools', { signal }),
+  });
+  const toolByName = new Map((tools.data ?? []).map((t) => [t.name, t]));
 
   const active = requests.data?.some((r) => isActiveAgentRequest(r.status)) ?? false;
   const create = useMutation({
@@ -230,7 +236,8 @@ export function AgenticOpsPage() {
             </CardTitle>
             <CardDescription>
               Catálogo fechado: o orquestrador só delega a estes especialistas, cada um com as
-              ferramentas listadas (leitura do repositório + registro de achados).
+              ferramentas listadas. Contorno: lê o código; preenchido: lê dados agregados de
+              operação (contagens, custos, decisões anteriores — nunca dados de clientes).
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -248,11 +255,19 @@ export function AgenticOpsPage() {
                     </div>
                     <p className="mt-1 text-sm text-muted-foreground">{a.description}</p>
                     <div className="mt-2 flex flex-wrap gap-1">
-                      {a.tools.map((t) => (
-                        <Badge key={t} variant="outline">
-                          {t}
-                        </Badge>
-                      ))}
+                      {a.tools.map((t) => {
+                        const view = toolByName.get(t);
+                        return (
+                          <Badge
+                            key={t}
+                            variant={view?.dataClass === 'aggregate' ? 'secondary' : 'outline'}
+                            title={view?.description}
+                            data-data-class={view?.dataClass}
+                          >
+                            {t}
+                          </Badge>
+                        );
+                      })}
                     </div>
                   </li>
                 ))}

@@ -1,8 +1,12 @@
+import { mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type Anthropic from '@anthropic-ai/sdk';
 import { ACTIVE_AGENT_REQUEST_STATUSES, Role, cpfCheckDigits } from '@creditflow/shared';
 import { Test } from '@nestjs/testing';
 import { AppModule } from '../../src/app.module.js';
 import { Prisma } from '../../src/generated/prisma/client.js';
+import { AgentDataService } from '../../src/modules/agent-ops/agent-data.service.js';
 import { AGENT_OPS_CLIENT } from '../../src/modules/agent-ops/agent-ops.settings.js';
 import { AgentOpsWorker } from '../../src/modules/agent-ops/agent-ops.worker.js';
 import { type TestApp, createTestApp, signedIn } from '../helpers/app.js';
@@ -213,6 +217,8 @@ describe('agentic operations (integration)', () => {
       'list_dir',
       'read_file',
       'search_text',
+      'get_previous_findings',
+      'get_ai_metrics',
       'submit_finding',
     ]);
     expect(String(specialist.messages[0]!.content)).toContain(
@@ -271,6 +277,36 @@ describe('agentic operations (integration)', () => {
 
     // The tool trace is append-only in the database.
     await expect(t.prisma.agentToolCall.updateMany({ data: { ok: false } })).rejects.toThrow();
+  });
+
+  it('refuses a duplicate finding and tells the agent which one it repeats', async () => {
+    const admin = await signedIn(t, Role.ADMIN);
+    const happy = happyScript();
+    script = (p) =>
+      kind(p) === 'segurança'
+        ? [
+            tool('submit_finding', finding()),
+            tool(
+              'submit_finding',
+              finding({ title: 'A busca do builder executa a regex do modelo' }),
+            ),
+            done('Pronto.'),
+          ][turn(p)]!
+        : happy(p);
+    const { id } = (
+      await admin.http.post('/api/v1/agent-ops/requests', { prompt: PROMPT }).expect(202)
+    ).body;
+    await t.app.get(AgentOpsWorker).runOnce();
+    const d = (await admin.http.get(`/api/v1/agent-ops/requests/${id}`).expect(200)).body;
+    const sec = d.tasks.find((x: { agentKey: string }) => x.agentKey === 'security');
+    expect(sec.toolCalls.map((c: { ok: boolean }) => c.ok)).toEqual([true, false]);
+    const dupResult = calls
+      .filter((c) => kind(c) === 'segurança' && turn(c) === 2)
+      .flatMap((c) => JSON.stringify(c.messages.at(-1)));
+    expect(dupResult.join()).toContain('Possível duplicata de F1 (nesta solicitação');
+    expect(d.findings.filter((f: { agentKey: string }) => f.agentKey === 'security')).toHaveLength(
+      1,
+    );
   });
 
   it('is admin-only', async () => {
@@ -529,5 +565,194 @@ describe('agentic operations runtime (integration)', () => {
     });
     expect(calls.some((c) => ['desempenho', 'report'].includes(kind(c)))).toBe(false);
     expect(await worker.runOnce()).toBeNull();
+  });
+});
+
+describe('agentic operations data tools (integration)', () => {
+  let t: TestApp;
+  beforeAll(async () => {
+    t = await createTestApp((b) => b.overrideProvider(AGENT_OPS_CLIENT).useValue(null));
+  });
+  afterAll(async () => {
+    await t?.close();
+  });
+
+  it('returns aggregates only: no customer data, document content, comments or notes', async () => {
+    await resetDatabase(t.prisma);
+    const admin = await signedIn(t, Role.ADMIN);
+    const cpf = cpfCheckDigits('529982247');
+    const SECRETS = [
+      'Maria Sigilosa',
+      cpf,
+      'maria.sigilosa@exemplo.test',
+      'Rua Secreta',
+      'holerite-maria.pdf',
+      'comentario-sigiloso',
+      'nota-sigilosa',
+      'descricao-sigilosa',
+      'detalhe-sigiloso',
+    ];
+    const customer = await t.prisma.customer.create({
+      data: {
+        type: 'INDIVIDUAL',
+        name: 'Maria Sigilosa',
+        documentNumber: cpf,
+        email: 'maria.sigilosa@exemplo.test',
+        phone: '+55 11 90000-0001',
+        birthOrFoundationDate: new Date('1985-03-10'),
+        addressStreet: 'Rua Secreta',
+        addressNumber: '1',
+        addressDistrict: 'Centro',
+        addressCity: 'Cidade Demo',
+        addressState: 'SP',
+        addressZipCode: '01000000',
+        status: 'ACTIVE',
+        createdById: admin.user.id,
+      },
+    });
+    const app = await t.prisma.creditApplication.create({
+      data: {
+        customerId: customer.id,
+        productType: 'PERSONAL_LOAN',
+        requestedAmount: new Prisma.Decimal('10000.00'),
+        termMonths: 24,
+        purpose: 'Reforma',
+        declaredMonthlyIncome: new Prisma.Decimal('5000.00'),
+        createdById: admin.user.id,
+      },
+    });
+    const doc = await t.prisma.creditDocument.create({
+      data: {
+        applicationId: app.id,
+        type: 'PROOF_OF_INCOME',
+        originalName: 'holerite-maria.pdf',
+        storageKey: 'documents/x',
+        mimeType: 'application/pdf',
+        sizeBytes: 10,
+        sha256: 'a'.repeat(64),
+        uploadedById: admin.user.id,
+      },
+    });
+    const run = await t.prisma.aiAnalysisRun.create({
+      data: {
+        applicationId: app.id,
+        trigger: 'MANUAL',
+        status: 'SUCCEEDED',
+        inputFingerprint: 'b'.repeat(64),
+        applicationVersion: 1,
+        model: 'claude-haiku-5-5',
+        pipelineVersion: 'p',
+        extractionSchemaVersion: 's',
+        promptVersion: 'v',
+        costUsd: new Prisma.Decimal('0.01'),
+        finishedAt: new Date(),
+        reportSnapshot: { findings: [{ subject: 'NAME', value: 'Maria Sigilosa', cpf }] },
+      },
+    });
+    await t.prisma.aiDocumentExtraction.create({
+      data: {
+        runId: run.id,
+        documentId: doc.id,
+        documentSha256: 'a'.repeat(64),
+        declaredType: 'PROOF_OF_INCOME',
+        status: 'OK',
+        hasTextLayer: true,
+        injectionAlert: false,
+        injectionPatterns: [],
+        fields: [{ key: 'name', value: 'Maria Sigilosa', quote: `Maria Sigilosa ${cpf}` }],
+        schemaErrors: [],
+      },
+    });
+    await t.prisma.aiFindingFeedback.create({
+      data: {
+        runId: run.id,
+        findingId: 'NAME:x',
+        authorId: admin.user.id,
+        verdict: 'INCORRECT',
+        comment: 'comentario-sigiloso',
+      },
+    });
+    const req = await t.prisma.agentRequest.create({
+      data: {
+        prompt: PROMPT,
+        requestedById: admin.user.id,
+        model: 'claude-haiku-5-5',
+        maxCostUsd: new Prisma.Decimal('0.5'),
+        maxTasks: 4,
+        maxTurnsPerTask: 25,
+        timeoutMs: 900_000,
+        status: 'SUCCEEDED',
+        finishedAt: new Date(),
+      },
+    });
+    const task = await t.prisma.agentTask.create({
+      data: {
+        requestId: req.id,
+        seq: 1,
+        agentKey: 'security',
+        agentVersion: 'security-v3',
+        objective: 'x'.repeat(30),
+        status: 'SUCCEEDED',
+        stopReason: 'done',
+        turns: 4,
+        finishedAt: new Date(),
+      },
+    });
+    await t.prisma.agentFinding.create({
+      data: {
+        requestId: req.id,
+        taskId: task.id,
+        ref: 'F1',
+        agentKey: 'security',
+        title: 'Rota sem paginação',
+        category: 'PERFORMANCE',
+        severity: 'LOW',
+        area: 'Clientes',
+        description: 'descricao-sigilosa',
+        evidence: 'e',
+        recommendation: 'r',
+        files: ['README.md'],
+        decision: 'REJECTED',
+        decisionNote: 'nota-sigilosa',
+        decidedById: admin.user.id,
+        decidedAt: new Date(),
+      },
+    });
+    const dir = await mkdtemp(join(tmpdir(), 'role-reports-'));
+    await writeFile(
+      join(dir, '2026-11-28T10-00-00-000Z.json'),
+      JSON.stringify({
+        model: 'claude-haiku-5-5',
+        agentCostUsd: 0.03,
+        productCostUsd: 0.01,
+        scenarios: [
+          {
+            id: 'aprovacao',
+            title: 'Fluxo completo',
+            phases: [{ result: { finalText: 'Maria Sigilosa aprovada' } }],
+            checks: [{ name: 'solicitação aprovada', ok: true, detail: 'detalhe-sigiloso' }],
+          },
+        ],
+        permissions: [{ name: 'admin não decide crédito', ok: true, detail: 'detalhe-sigiloso' }],
+      }),
+    );
+
+    const data = t.app.get(AgentDataService);
+    const outputs = {
+      aiMetrics: await data.aiMetrics(30),
+      stats: await data.agentOpsStats(30),
+      previous: await data.previousFindings({}),
+      report: await data.latestRoleAgentReport(dir),
+    };
+    // Useful aggregates are there…
+    expect(outputs.aiMetrics.feedback).toMatchObject({ total: 1, incorrect: 1 });
+    expect(outputs.stats.agents[0]).toMatchObject({ agentKey: 'security', tasks: 1, findings: 1 });
+    expect(outputs.previous[0]).toMatchObject({ ref: 'F1', decision: 'REJECTED' });
+    expect(outputs.report?.scenarios[0]?.checks).toEqual([
+      { name: 'solicitação aprovada', ok: true },
+    ]);
+    // …and nothing personal or free-text.
+    const dumped = JSON.stringify(outputs);
+    for (const s of SECRETS) expect(dumped, s).not.toContain(s);
   });
 });

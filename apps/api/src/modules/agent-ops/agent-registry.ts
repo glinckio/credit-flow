@@ -22,7 +22,9 @@ export interface AgentDefinition {
   focus: string[];
 }
 
-const READ_ONLY_ANALYSIS = ['list_dir', 'read_file', 'search_text', 'submit_finding'];
+const CODE = ['list_dir', 'read_file', 'search_text'];
+/** Every specialist: code + previous findings (avoid repeats) + record. */
+const base = (...data: string[]) => [...CODE, 'get_previous_findings', ...data, 'submit_finding'];
 
 export const AGENT_REGISTRY: readonly AgentDefinition[] = [
   {
@@ -32,9 +34,9 @@ export const AGENT_REGISTRY: readonly AgentDefinition[] = [
       'Avalia módulos, fronteiras, acoplamento, contratos compartilhados e aderência aos ADRs.',
     capabilities: ['fronteiras entre módulos', 'aderência a ADRs', 'evolução e escalabilidade'],
     keywords: ['arquitetura', 'módulo', 'modulo', 'acoplamento', 'escalab', 'design', 'estrutura'],
-    tools: READ_ONLY_ANALYSIS,
+    tools: base(),
     effort: 'medium',
-    version: 'architecture-v2',
+    version: 'architecture-v3',
     focus: [
       'Foco: arquitetura. Verifique fronteiras entre módulos (um módulo só usa outro pelo service exportado),',
       'duplicação de regras fora de packages/shared, processos em segundo plano dentro da API, pontos únicos de falha,',
@@ -63,9 +65,9 @@ export const AGENT_REGISTRY: readonly AgentDefinition[] = [
       'lgpd',
       'privacidade',
     ],
-    tools: READ_ONLY_ANALYSIS,
+    tools: base('get_ai_metrics'),
     effort: 'medium',
-    version: 'security-v2',
+    version: 'security-v3',
     focus: [
       'Foco: segurança. Verifique rotas sem permissão adequada, regras de objeto (responsável, visibilidade),',
       'validação de entrada, uploads, dados pessoais em logs/auditoria/prompts, envio de dados a provedores de IA,',
@@ -90,9 +92,9 @@ export const AGENT_REGISTRY: readonly AgentDefinition[] = [
       'índice',
       'indice',
     ],
-    tools: READ_ONLY_ANALYSIS,
+    tools: base('get_ai_metrics'),
     effort: 'medium',
-    version: 'performance-v2',
+    version: 'performance-v3',
     focus: [
       'Foco: desempenho. Verifique consultas Prisma sem índice correspondente em prisma/schema.prisma, N+1,',
       'listas sem paginação ou com corte antes de ordenar, trabalho síncrono pesado no event loop, polling,',
@@ -115,9 +117,9 @@ export const AGENT_REGISTRY: readonly AgentDefinition[] = [
       'dívida',
       'divida',
     ],
-    tools: READ_ONLY_ANALYSIS,
+    tools: base('get_ai_metrics', 'get_role_agent_report'),
     effort: 'medium',
-    version: 'quality-v2',
+    version: 'quality-v3',
     focus: [
       'Foco: qualidade e testes. Compare o código com os testes (*.spec.ts, test/integration, e2e/) e aponte',
       'comportamentos críticos sem teste, erros engolidos, duplicação relevante e código difícil de manter.',
@@ -141,9 +143,9 @@ export const AGENT_REGISTRY: readonly AgentDefinition[] = [
       'resiliencia',
       'infra',
     ],
-    tools: READ_ONLY_ANALYSIS,
+    tools: base('get_ai_metrics', 'get_agent_ops_stats', 'get_role_agent_report'),
     effort: 'medium',
-    version: 'operations-v2',
+    version: 'operations-v3',
     focus: [
       'Foco: operações. Verifique logs e correlação, métricas, alertas, validação de configuração (.env.example,',
       'src/config), artefatos de implantação, recuperação de falhas em workers, retenção e tetos de custo de IA.',
@@ -187,6 +189,9 @@ const SHARED_RULES = [
   '10. Contexto atual: piloto com dados sintéticos e volume baixo, uma instância da API. Calibre a severidade ao',
   '    risco de hoje. Se o problema só aparece com escala (muitos registros, várias instâncias), diga isso na',
   '    descrição e não use HIGH ou CRITICAL apenas por crescimento hipotético.',
+  '11. Ferramentas get_*: dados AGREGADOS de operação (contagens, custos, taxas, decisões anteriores). Use-os como',
+  '    evidência de comportamento real (cite a ferramenta e o número) e consulte get_previous_findings antes de',
+  '    registrar algo que pode já ter sido apontado.',
 ];
 
 export function systemPromptFor(agent: AgentDefinition): string {

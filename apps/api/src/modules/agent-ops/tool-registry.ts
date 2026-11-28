@@ -2,17 +2,20 @@ import {
   AGENT_OPS_LIMITS,
   AgentFindingCategory,
   AgentFindingSeverity,
+  RecommendationDecision,
   type AgentToolView,
 } from '@creditflow/shared';
 import type { AgentTool } from '../../common/ai/tool-agent.js';
 import type { RepositorySandbox } from '../../common/ai/repository-sandbox.js';
+import type { AgentDataSource } from './agent-data.service.js';
 
 /**
  * Tool Registry (ADR-0013). Every tool an agent may receive is declared here,
- * with its access level. Phase 1 has NO tool that writes code, data or calls
- * the network: `read` tools see the repository sandbox (secrets, build output,
- * dependencies and runtime data are invisible), and the only `record` tool
- * stores a finding of the running task.
+ * with its access level and the class of data it returns. No tool writes code,
+ * data or calls the network: `read` tools see the repository sandbox (secrets,
+ * build output, dependencies and runtime data are invisible) or AGGREGATED
+ * operational data (Phase 3); the only `record` tool stores a finding of the
+ * running task. There is no "personal" data class: no tool may return it.
  */
 
 export interface FindingDraft {
@@ -37,11 +40,19 @@ export interface FindingSink {
 export interface ToolContext {
   repo: RepositorySandbox;
   findings: FindingSink;
+  data: AgentDataSource;
+  /** The running request (excluded from "previous findings"). */
+  requestId: string;
 }
+
+/** code: repository files; aggregate: counts, rates, costs, versions, agent-written titles. */
+export type DataClass = 'code' | 'aggregate';
+export const ALLOWED_DATA_CLASSES: readonly DataClass[] = ['code', 'aggregate'];
 
 export interface ToolDefinition {
   name: string;
   access: 'read' | 'record';
+  dataClass: DataClass;
   description: string;
   build(ctx: ToolContext): AgentTool;
 }
@@ -96,6 +107,7 @@ export const TOOL_REGISTRY: readonly ToolDefinition[] = [
   {
     name: 'list_dir',
     access: 'read',
+    dataClass: 'code',
     description: 'Lista arquivos e pastas do repositório (somente leitura).',
     build: ({ repo }) => ({
       name: 'list_dir',
@@ -111,6 +123,7 @@ export const TOOL_REGISTRY: readonly ToolDefinition[] = [
   {
     name: 'read_file',
     access: 'read',
+    dataClass: 'code',
     description: 'Lê um arquivo de texto do repositório com números de linha.',
     build: ({ repo }) => ({
       name: 'read_file',
@@ -136,6 +149,7 @@ export const TOOL_REGISTRY: readonly ToolDefinition[] = [
   {
     name: 'search_text',
     access: 'read',
+    dataClass: 'code',
     description: 'Busca literal (sem expressão regular) nos arquivos de texto do repositório.',
     build: ({ repo }) => ({
       name: 'search_text',
@@ -153,6 +167,7 @@ export const TOOL_REGISTRY: readonly ToolDefinition[] = [
   {
     name: 'submit_finding',
     access: 'record',
+    dataClass: 'code',
     description: 'Registra um achado (recomendação) da tarefa atual para revisão humana.',
     build: ({ repo, findings }) => ({
       name: 'submit_finding',
@@ -196,7 +211,101 @@ export const TOOL_REGISTRY: readonly ToolDefinition[] = [
       },
     }),
   },
+  {
+    name: 'get_ai_metrics',
+    access: 'read',
+    dataClass: 'aggregate',
+    description:
+      'Métricas agregadas da análise de IA (execuções, custo, latência, falhas, feedback).',
+    build: ({ data }) => ({
+      name: 'get_ai_metrics',
+      description:
+        'Métricas AGREGADAS da análise de IA de crédito na janela: execuções por status, custo, latência, documentos por status, alertas de injeção, achados por tipo, narrativa, taxa de correção dos analistas por assunto e versões. Sem conteúdo de documentos ou de clientes.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          days: { type: 'integer', description: 'janela em dias (1 a 90; padrão 30)' },
+        },
+        additionalProperties: false,
+      },
+      run: async (i) => JSON.stringify(await data.aiMetrics(clampDays(i.days))),
+    }),
+  },
+  {
+    name: 'get_agent_ops_stats',
+    access: 'read',
+    dataClass: 'aggregate',
+    description: 'Estatísticas do próprio Agentic Operations (tarefas, paradas, custo, decisões).',
+    build: ({ data }) => ({
+      name: 'get_agent_ops_stats',
+      description:
+        'Estatísticas AGREGADAS do Agentic Operations na janela: solicitações por status e custo; por agente, tarefas, status, motivos de parada, turnos médios, custo e achados; achados por decisão humana.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          days: { type: 'integer', description: 'janela em dias (1 a 90; padrão 30)' },
+        },
+        additionalProperties: false,
+      },
+      run: async (i) => JSON.stringify(await data.agentOpsStats(clampDays(i.days))),
+    }),
+  },
+  {
+    name: 'get_previous_findings',
+    access: 'read',
+    dataClass: 'aggregate',
+    description: 'Achados de análises anteriores com a decisão humana (para não repetir).',
+    build: ({ data, requestId }) => ({
+      name: 'get_previous_findings',
+      description:
+        'Achados de análises ANTERIORES (título, severidade, categoria, arquivos e decisão humana: PENDING, APPROVED, REJECTED, DEFERRED). Use para não repetir o que já foi registrado e para respeitar o que foi rejeitado. Até 100, mais recentes primeiro.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          decision: { type: 'string', enum: enumOf(RecommendationDecision) },
+          category: { type: 'string', enum: enumOf(AgentFindingCategory) },
+          limit: { type: 'integer' },
+        },
+        additionalProperties: false,
+      },
+      run: async (i) => {
+        const decision = typeof i.decision === 'string' ? i.decision : undefined;
+        const category = typeof i.category === 'string' ? i.category : undefined;
+        if (decision && !enumOf(RecommendationDecision).includes(decision as never))
+          throw new Error('decision inválida.');
+        if (category && !enumOf(AgentFindingCategory).includes(category as never))
+          throw new Error('category inválida.');
+        const rows = await data.previousFindings({
+          decision,
+          category,
+          excludeRequestId: requestId,
+          limit: typeof i.limit === 'number' ? i.limit : undefined,
+        });
+        return rows.length ? JSON.stringify(rows) : 'Nenhum achado anterior.';
+      },
+    }),
+  },
+  {
+    name: 'get_role_agent_report',
+    access: 'read',
+    dataClass: 'aggregate',
+    description: 'Resumo do último teste de fluxos pelos agentes por papel (verificações e custo).',
+    build: ({ data }) => ({
+      name: 'get_role_agent_report',
+      description:
+        'Resumo do último relatório dos agentes por papel (testes de fluxo de ponta a ponta em banco isolado): cenários, nome de cada verificação com sucesso/falha, sondas de permissão e custo.',
+      input_schema: { type: 'object', properties: {}, additionalProperties: false },
+      run: async () => {
+        const r = await data.latestRoleAgentReport();
+        return r ? JSON.stringify(r) : 'Nenhum relatório dos agentes por papel disponível.';
+      },
+    }),
+  },
 ];
+
+/** Aggregation window: 1–90 days, default 30. */
+const clampDays = (v: unknown) =>
+  typeof v === 'number' && Number.isFinite(v) ? Math.min(90, Math.max(1, Math.floor(v))) : 30;
 
 const BY_NAME = new Map(TOOL_REGISTRY.map((t) => [t.name, t]));
 
@@ -214,7 +323,12 @@ export function buildTools(names: readonly string[], ctx: ToolContext): AgentToo
 }
 
 export const toolViews = (): AgentToolView[] =>
-  TOOL_REGISTRY.map(({ name, access, description }) => ({ name, access, description }));
+  TOOL_REGISTRY.map(({ name, access, dataClass, description }) => ({
+    name,
+    access,
+    dataClass,
+    description,
+  }));
 
 /** Summary of a tool input for the persisted trace: short strings only, never file contents. */
 export function summarizeToolInput(tool: string, input: unknown): Record<string, unknown> {
@@ -227,6 +341,13 @@ export function summarizeToolInput(tool: string, input: unknown): Record<string,
       return { path: s(i.path), startLine: i.startLine ?? null, endLine: i.endLine ?? null };
     case 'search_text':
       return { query: s(i.query, 100), path: s(i.path) ?? '.' };
+    case 'get_ai_metrics':
+    case 'get_agent_ops_stats':
+      return { days: typeof i.days === 'number' ? i.days : null };
+    case 'get_previous_findings':
+      return { decision: s(i.decision, 20) ?? null, category: s(i.category, 20) ?? null };
+    case 'get_role_agent_report':
+      return {};
     case 'submit_finding':
       return { title: s(i.title, 120), severity: s(i.severity, 20), category: s(i.category, 20) };
     default:

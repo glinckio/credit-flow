@@ -179,6 +179,8 @@ export interface AgentDefinitionView {
 export interface AgentToolView {
   name: string;
   access: 'read' | 'record';
+  /** code: repository files; aggregate: counts/rates/costs/titles. Never personal data. */
+  dataClass: 'code' | 'aggregate';
   description: string;
 }
 

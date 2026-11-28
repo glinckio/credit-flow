@@ -5,8 +5,9 @@
  * - the objective set by the orchestrator;
  * - the admin's request (already screened for personal data), marked as data;
  * - titles of findings already recorded in this request (avoid repetition);
- * - titles of recommendations humans REJECTED before (do not re-submit them
- *   without a new fact).
+ * - titles of earlier recommendations by human decision (Phase 3): approved
+ *   and deferred ones are not repeated, rejected ones are not re-submitted
+ *   without a new fact.
  *
  * Never: customer data, documents, other tasks' conversations, secrets.
  */
@@ -15,19 +16,27 @@ export interface TaskContextInput {
   objective: string;
   prompt: string;
   recorded: ReadonlyArray<{ ref: string; agentKey: string; title: string }>;
-  rejected: readonly string[];
+  decided: {
+    approved: readonly string[];
+    deferred: readonly string[];
+    rejected: readonly string[];
+  };
 }
 
 const MAX_LISTED = 30;
 
 /** Model-written titles may carry injected text: one line each, clipped. */
 const oneLine = (s: string, max = 140) => s.replace(/\s+/g, ' ').trim().slice(0, max);
+const list = (items: readonly string[], empty: string) =>
+  items
+    .slice(0, MAX_LISTED)
+    .map((t) => `- ${oneLine(t)}`)
+    .join('\n') || empty;
 
 export function buildTaskMessage(c: TaskContextInput): string {
   const recorded = c.recorded
     .slice(-MAX_LISTED)
     .map((f) => `- ${f.ref} (${f.agentKey}): ${oneLine(f.title)}`);
-  const rejected = c.rejected.slice(0, MAX_LISTED).map((t) => `- ${oneLine(t)}`);
   return [
     'Objetivo da sua tarefa (definido pelo orquestrador):',
     `<objetivo>\n${c.objective}\n</objetivo>`,
@@ -38,8 +47,12 @@ export function buildTaskMessage(c: TaskContextInput): string {
     'Achados já registrados nesta solicitação por outros especialistas (não repita):',
     `<achados_registrados>\n${recorded.join('\n') || '(nenhum)'}\n</achados_registrados>`,
     '',
+    'Recomendações anteriores já aprovadas ou adiadas por humanos (já conhecidas; não repita):',
+    `<aprovadas>\n${list(c.decided.approved, '(nenhuma)')}\n</aprovadas>`,
+    `<adiadas>\n${list(c.decided.deferred, '(nenhuma)')}\n</adiadas>`,
+    '',
     'Recomendações rejeitadas por humanos em análises anteriores (não reapresente sem fato novo):',
-    `<rejeitadas>\n${rejected.join('\n') || '(nenhuma)'}\n</rejeitadas>`,
+    `<rejeitadas>\n${list(c.decided.rejected, '(nenhuma)')}\n</rejeitadas>`,
     '',
     'Investigue com as ferramentas, registre os achados com submit_finding e termine com o resumo.',
   ].join('\n');

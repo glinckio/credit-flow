@@ -13,7 +13,9 @@ import { type AgentRunResult, runToolAgent } from '../../common/ai/tool-agent.js
 import { structuredCall } from '../../common/ai/structured-call.js';
 import { RepositorySandbox } from '../../common/ai/repository-sandbox.js';
 import { AGENT_REGISTRY, agentByKey, systemPromptFor } from './agent-registry.js';
+import type { AgentDataSource } from './agent-data.service.js';
 import { buildTaskMessage } from './context.js';
+import { type DedupCandidate, duplicateMessage, findDuplicate } from './dedup.js';
 import {
   type FindingForReport,
   type Plan,
@@ -56,6 +58,8 @@ export interface OrchestratorDeps {
   db: Db;
   client: Pick<Anthropic, 'messages'>;
   sourceDir: string;
+  /** Aggregated operational data for the data tools (Phase 3). */
+  data: AgentDataSource;
   /** Per model request. */
   requestTimeoutMs: number;
   /**
@@ -187,14 +191,20 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
     const repo = await RepositorySandbox.open(deps.sourceDir);
     const tasks = await db.agentTask.findMany({ where: { requestId }, orderBy: { seq: 'asc' } });
     const recorded: Array<{ ref: string; agentKey: string; title: string }> = [];
-    const rejected = (
-      await db.agentFinding.findMany({
-        where: { decision: 'REJECTED', requestId: { not: requestId } },
-        orderBy: { decidedAt: 'desc' },
-        take: 20,
-        select: { title: true },
-      })
-    ).map((f) => f.title);
+    // Earlier findings, whatever the human decision: context by decision + duplicate check.
+    const earlier = await db.agentFinding.findMany({
+      where: { requestId: { not: requestId } },
+      orderBy: { createdAt: 'desc' },
+      take: 300,
+      select: { ref: true, title: true, files: true, category: true, decision: true },
+    });
+    const titlesBy = (d: string) => earlier.filter((f) => f.decision === d).map((f) => f.title);
+    const decided = {
+      approved: titlesBy('APPROVED'),
+      deferred: titlesBy('DEFERRED'),
+      rejected: titlesBy('REJECTED'),
+    };
+    const known: DedupCandidate[] = earlier.map((f) => ({ ...f, sameRequest: false }));
     const reserve = reserveFor(maxCost);
     let cancelled = false;
 
@@ -229,11 +239,21 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
       const sink = {
         count: () => taskFindings,
         submit: async (draft: FindingDraft) => {
+          const dup = findDuplicate(draft, known);
+          if (dup) throw new Error(duplicateMessage(dup));
           const ref = `F${recorded.length + 1}`;
           await db.agentFinding.create({
             data: { ...draft, requestId, taskId: task.id, ref, agentKey: agent.key },
           });
           recorded.push({ ref, agentKey: agent.key, title: draft.title });
+          known.push({
+            ref,
+            title: draft.title,
+            files: draft.files,
+            category: draft.category,
+            decision: 'PENDING',
+            sameRequest: true,
+          });
           taskFindings++;
           return ref;
         },
@@ -250,9 +270,9 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
             objective: task.objective,
             prompt: req.prompt,
             recorded,
-            rejected,
+            decided,
           }),
-          tools: buildTools(agent.tools, { repo, findings: sink }),
+          tools: buildTools(agent.tools, { repo, findings: sink, data: deps.data, requestId }),
           maxTurns: req.maxTurnsPerTask,
           maxCostUsd: perTask,
           maxTokens: 8000,

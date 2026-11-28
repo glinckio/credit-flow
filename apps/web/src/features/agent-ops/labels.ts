@@ -16,6 +16,7 @@ export const agentOpsKeys = {
   config: ['agent-ops', 'config'] as const,
   overview: ['agent-ops', 'overview'] as const,
   agents: ['agent-ops', 'agents'] as const,
+  tools: ['agent-ops', 'tools'] as const,
   requests: ['agent-ops', 'requests'] as const,
   request: (id: string) => ['agent-ops', 'requests', id] as const,
   findings: (decision: string, severity: string) =>
