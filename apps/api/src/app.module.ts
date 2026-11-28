@@ -12,6 +12,8 @@ import { RequestContextMiddleware } from './common/request-context.middleware.js
 import { type Env, validateEnv } from './config/env.js';
 import { PrismaModule } from './infra/prisma/prisma.module.js';
 import { StorageModule } from './infra/storage/storage.module.js';
+import { AiAnalysisModule } from './modules/ai-analysis/ai-analysis.module.js';
+import { BuilderModule } from './modules/builder/builder.module.js';
 import { AnalysisModule } from './modules/analysis/analysis.module.js';
 import { AuditModule } from './modules/audit/audit.module.js';
 import { AccessGuard } from './modules/auth/access.guard.js';
@@ -63,6 +65,8 @@ import { UsersModule } from './modules/users/users.module.js';
     ApplicationsModule,
     DocumentsModule,
     AnalysisModule,
+    AiAnalysisModule,
+    BuilderModule,
     DashboardModule,
     HealthModule,
   ],

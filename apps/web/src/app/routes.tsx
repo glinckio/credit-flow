@@ -15,6 +15,10 @@ const lazy = {
     import('@/features/dashboard/DashboardPage').then((m) => ({ Component: m.DashboardPage })),
   users: () => import('@/features/admin-users/UsersPage').then((m) => ({ Component: m.UsersPage })),
   audit: () => import('@/features/audit/AuditPage').then((m) => ({ Component: m.AuditPage })),
+  insights: () =>
+    import('@/features/builder/InsightsPage').then((m) => ({ Component: m.InsightsPage })),
+  aiMetrics: () =>
+    import('@/features/ai-analysis/AiMetricsPage').then((m) => ({ Component: m.AiMetricsPage })),
   login: () => import('@/features/auth/LoginPage').then((m) => ({ Component: m.LoginPage })),
   changePassword: () =>
     import('@/features/auth/ChangePasswordPage').then((m) => ({ Component: m.ChangePasswordPage })),
@@ -113,6 +117,16 @@ export const routes: RouteObject[] = [
             path: '/admin/auditoria',
             element: <RequirePermission permission={Permission.AUDIT_READ} />,
             children: [{ index: true, lazy: lazy.audit }],
+          },
+          {
+            path: '/admin/ia',
+            element: <RequirePermission permission={Permission.AI_ANALYSIS_METRICS} />,
+            children: [{ index: true, lazy: lazy.aiMetrics }],
+          },
+          {
+            path: '/admin/insights',
+            element: <RequirePermission permission={Permission.BUILDER_MANAGE} />,
+            children: [{ index: true, lazy: lazy.insights }],
           },
           { path: '*', element: <NotFoundPage /> },
         ],
