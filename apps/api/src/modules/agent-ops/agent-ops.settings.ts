@@ -6,6 +6,10 @@ import { Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Env } from '../../config/env.js';
 import { REPO_ROOT } from '../../infra/storage/storage.module.js';
+import { SdkImplementationAgent } from './implementation/agent.js';
+import type { ImplementationRuntime } from './implementation/executor.js';
+import { DockerSandbox } from './implementation/sandbox.js';
+import { GitWorkspace } from './implementation/workspace.js';
 
 /** Model client of Agentic Operations; null without ANTHROPIC_API_KEY. Tests inject a scripted fake. */
 export type AgentOpsClient = Pick<Anthropic, 'messages'> | null;
@@ -14,6 +18,21 @@ export const AGENT_OPS_CLIENT = Symbol('AGENT_OPS_CLIENT');
 export function agentOpsClientFactory(config: ConfigService<Env, true>): AgentOpsClient {
   const apiKey = config.get('ANTHROPIC_API_KEY', { infer: true });
   return apiKey ? new Anthropic({ apiKey, maxRetries: 1, timeout: 120_000 }) : null;
+}
+
+/** Phase 6 runtime (Docker sandbox, Agent SDK, git workspace); null without API key. Tests inject fakes. */
+export const IMPLEMENTATION_RUNTIME = Symbol('IMPLEMENTATION_RUNTIME');
+export function implementationRuntimeFactory(
+  config: ConfigService<Env, true>,
+  settings: AgentOpsSettings,
+): ImplementationRuntime | null {
+  const apiKey = config.get('ANTHROPIC_API_KEY', { infer: true });
+  if (!apiKey) return null;
+  return {
+    sandbox: new DockerSandbox(settings.sourceDir()),
+    agent: new SdkImplementationAgent(apiKey),
+    workspace: (root) => new GitWorkspace(root),
+  };
 }
 
 export interface AgentOpsLimits {

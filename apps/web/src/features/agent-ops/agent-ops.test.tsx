@@ -148,6 +148,7 @@ const detail: AgentRequestDetail = {
     notSeenAgain: [],
   },
   proposal: null,
+  implementation: null,
 };
 
 const proposalDetail: AgentRequestDetail = {
@@ -184,6 +185,55 @@ const proposalDetail: AgentRequestDetail = {
     decidedBy: null,
     decidedAt: null,
     createdAt: '2026-11-28T13:00:00Z',
+    latestRun: null,
+  },
+};
+
+const authorizedDetail: AgentRequestDetail = {
+  ...proposalDetail,
+  id: 'r5',
+  proposal: {
+    ...proposalDetail.proposal!,
+    status: 'AUTHORIZED',
+    decidedBy: { id: 'u2', name: 'Admin B' },
+    decidedAt: '2026-11-28T14:00:00Z',
+  },
+};
+
+const implementationDetail: AgentRequestDetail = {
+  ...detail,
+  id: 'r4',
+  purpose: 'IMPLEMENTATION',
+  parentFinding: { id: 'f1', requestId: 'r1', ref: 'F1', title: finding.title },
+  report: null,
+  findings: [],
+  comparison: null,
+  implementation: {
+    id: 'i1',
+    requestId: 'r4',
+    proposalId: 'p1',
+    status: 'CHECKS_FAILED',
+    branch: 'agent/impl-f1-abcd1234',
+    baseCommit: 'a'.repeat(40),
+    commitSha: 'b'.repeat(40),
+    filesChanged: 2,
+    insertions: 30,
+    deletions: 4,
+    diffStat: ' 2 files changed, 30 insertions(+), 4 deletions(-)',
+    patch: 'diff --git a/x b/x\n+novo',
+    checks: [
+      { name: 'typecheck', ok: true, exitCode: 0, durationMs: 40_000, outputTail: '' },
+      {
+        name: 'lint',
+        ok: false,
+        exitCode: 1,
+        durationMs: 9_000,
+        outputTail: 'no-unused-vars em x.ts',
+      },
+    ],
+    errorCode: null,
+    createdAt: '2026-11-28T15:00:00Z',
+    finishedAt: '2026-11-28T15:10:00Z',
   },
 };
 
@@ -234,6 +284,16 @@ function open(path: string, opts: { available?: boolean; role?: 'ADMIN' | 'ANALY
       if (url.endsWith('/agent-ops/findings/f1/propose') && method === 'POST')
         return jsonResponse({ ...detail, id: 'r3', status: 'QUEUED', purpose: 'PROPOSAL' }, 202);
       if (url.endsWith('/agent-ops/requests/r3')) return jsonResponse(proposalDetail);
+      if (url.endsWith('/agent-ops/implementation/availability'))
+        return jsonResponse({
+          available: true,
+          reason: null,
+          sandboxImage: 'creditflow-agent-sandbox:abc',
+        });
+      if (url.endsWith('/agent-ops/requests/r4')) return jsonResponse(implementationDetail);
+      if (url.endsWith('/agent-ops/requests/r5')) return jsonResponse(authorizedDetail);
+      if (url.endsWith('/agent-ops/proposals/p1/implement') && method === 'POST')
+        return jsonResponse({ ...implementationDetail, status: 'QUEUED' }, 202);
       if (url.endsWith('/agent-ops/proposals/p1') && method === 'PATCH')
         return jsonResponse({ ...proposalDetail.proposal, status: 'AUTHORIZED' });
       if (url.includes('/agent-ops/findings') && url.includes('APPROVED'))
@@ -428,5 +488,54 @@ describe('Agentic Operations — implementation proposals (Phase 5)', () => {
         body: { status: 'AUTHORIZED' },
       }),
     );
+  });
+});
+
+describe('Agentic Operations — implementation (Phase 6)', () => {
+  it('starts an authorized proposal only after confirming that the result is a local branch', async () => {
+    const calls = open('/admin/agentic/solicitacoes/r5');
+    const card = await screen.findByTestId('proposal');
+    const button = await within(card).findByRole('button', {
+      name: /Implementar num branch local/,
+    });
+    await waitFor(() => expect(button).toBeEnabled());
+    await userEvent.click(button);
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('branch LOCAL');
+    expect(dialog).toHaveTextContent('sem rede');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Confirmar' }));
+    await waitFor(() =>
+      expect(
+        calls.some((c) => c.method === 'POST' && c.url.endsWith('/proposals/p1/implement')),
+      ).toBe(true),
+    );
+    expect(await screen.findByTestId('implementation')).toBeInTheDocument();
+  });
+
+  it('shows the branch, the checks with failing output and the diff', async () => {
+    open('/admin/agentic/solicitacoes/r4');
+    const card = await screen.findByTestId('implementation');
+    expect(card).toHaveTextContent('Branch local com verificações falhando');
+    expect(card).toHaveTextContent('agent/impl-f1-abcd1234');
+    expect(card).toHaveTextContent('+30 −4');
+    expect(card).toHaveTextContent('Nada foi enviado ao GitHub');
+    expect(within(card).getByRole('list', { name: 'Verificações no sandbox' })).toHaveTextContent(
+      '✗ lint',
+    );
+    expect(card).toHaveTextContent('no-unused-vars em x.ts');
+  });
+
+  it('does not offer execution without the permission', async () => {
+    renderApp('/admin/agentic/solicitacoes/r5', {
+      user: makeUser('ADMIN', {
+        permissions: ['agent_ops.read', 'agent_ops.authorize_implementation'] as never,
+      }),
+      fetch: (url) =>
+        url.endsWith('/agent-ops/requests/r5')
+          ? jsonResponse(authorizedDetail)
+          : jsonResponse({ type: '/problems/x', title: 'x', status: 404 }, 404),
+    });
+    const card = await screen.findByTestId('proposal');
+    expect(within(card).queryByRole('button', { name: /Implementar/ })).toBeNull();
   });
 });

@@ -40,6 +40,12 @@ export const Permission = {
    * separate from approving it. Executes nothing; never authorizes merge or deploy.
    */
   AGENT_OPS_AUTHORIZE_IMPLEMENTATION: 'agent_ops.authorize_implementation',
+  /**
+   * Start the implementation of an AUTHORIZED proposal (Phase 6): an agent edits an
+   * isolated copy, checks run in a network-less sandbox, the result is a LOCAL branch.
+   * Never pushes, merges or deploys.
+   */
+  AGENT_OPS_EXECUTE_IMPLEMENTATION: 'agent_ops.execute_implementation',
 } as const;
 export type Permission = (typeof Permission)[keyof typeof Permission];
 
@@ -69,6 +75,7 @@ export const ROLE_PERMISSIONS: Readonly<Record<Role, readonly Permission[]>> = {
     P.AGENT_OPS_REQUEST,
     P.AGENT_OPS_REVIEW,
     P.AGENT_OPS_AUTHORIZE_IMPLEMENTATION,
+    P.AGENT_OPS_EXECUTE_IMPLEMENTATION,
   ],
   [Role.ANALYST]: [
     P.DASHBOARD_READ,

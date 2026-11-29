@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,7 +9,12 @@ import { Test } from '@nestjs/testing';
 import { AppModule } from '../../src/app.module.js';
 import { Prisma } from '../../src/generated/prisma/client.js';
 import { AgentDataService } from '../../src/modules/agent-ops/agent-data.service.js';
-import { AGENT_OPS_CLIENT } from '../../src/modules/agent-ops/agent-ops.settings.js';
+import {
+  AGENT_OPS_CLIENT,
+  IMPLEMENTATION_RUNTIME,
+} from '../../src/modules/agent-ops/agent-ops.settings.js';
+import type { ImplementationRuntime } from '../../src/modules/agent-ops/implementation/executor.js';
+import { GitWorkspace } from '../../src/modules/agent-ops/implementation/workspace.js';
 import { AgentOpsWorker } from '../../src/modules/agent-ops/agent-ops.worker.js';
 import { type TestApp, createTestApp, signedIn } from '../helpers/app.js';
 import { resetDatabase } from '../helpers/database.js';
@@ -470,11 +477,13 @@ describe('agentic operations (integration)', () => {
     const again = await admin.http.post(`/api/v1/agent-ops/findings/${f1.id}/propose`).expect(409);
     expect(again.body.type).toBe('/problems/proposal-exists');
 
+    // D9 (Phase 6): another admin authorizes; the approver cannot.
+    const other = await signedIn(t, Role.ADMIN);
     const analyst = await signedIn(t, Role.ANALYST);
     await analyst.http
       .patch(`/api/v1/agent-ops/proposals/${d.proposal.id}`, { status: 'AUTHORIZED' })
       .expect(403);
-    const authorized = await admin.http
+    const authorized = await other.http
       .patch(`/api/v1/agent-ops/proposals/${d.proposal.id}`, {
         status: 'AUTHORIZED',
         note: 'Pode seguir para a fase de execução quando existir.',
@@ -482,7 +491,7 @@ describe('agentic operations (integration)', () => {
       .expect(200);
     expect(authorized.body).toMatchObject({
       status: 'AUTHORIZED',
-      decidedBy: { id: admin.user.id },
+      decidedBy: { id: other.user.id },
       decisionNote: 'Pode seguir para a fase de execução quando existir.',
     });
     const audit = await t.prisma.auditEvent.findFirstOrThrow({
@@ -500,13 +509,13 @@ describe('agentic operations (integration)', () => {
     expect(listed[0].proposal).toMatchObject({ id: d.proposal.id, status: 'AUTHORIZED' });
 
     // Authorization requires the recommendation to stay approved.
-    await admin.http
+    await other.http
       .patch(`/api/v1/agent-ops/proposals/${d.proposal.id}`, { status: 'PROPOSED' })
       .expect(200);
     await admin.http
       .patch(`/api/v1/agent-ops/findings/${f1.id}`, { decision: 'DEFERRED' })
       .expect(200);
-    const stale = await admin.http
+    const stale = await other.http
       .patch(`/api/v1/agent-ops/proposals/${d.proposal.id}`, { status: 'AUTHORIZED' })
       .expect(409);
     expect(stale.body.type).toBe('/problems/finding-not-approved');
@@ -976,5 +985,229 @@ describe('agentic operations data tools (integration)', () => {
     // …and nothing personal or free-text.
     const dumped = JSON.stringify(outputs);
     for (const s of SECRETS) expect(dumped, s).not.toContain(s);
+  });
+});
+
+describe('agentic operations implementation (integration, Phase 6)', () => {
+  let t: TestApp;
+  let script: (p: Params) => Reply | Promise<Reply>;
+  const sandboxRuns: string[][] = [];
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  const repo = mkdtempSync(join(tmpdir(), 'cf-impl-repo-'));
+  let agentBehavior: 'edit' | 'nothing' = 'edit';
+  let checksOk = true;
+
+  const runtime: ImplementationRuntime = {
+    sandbox: {
+      available: async () => ({ ok: true, reason: null, image: 'fake:1' }),
+      run: async (_dir, checks) => {
+        sandboxRuns.push([...checks]);
+        return {
+          setupOk: true,
+          setupOutput: '',
+          timedOut: false,
+          checks: checks.map((name) => ({
+            name,
+            ok: checksOk,
+            exitCode: checksOk ? 0 : 1,
+            durationMs: 10,
+            outputTail: checksOk ? '' : 'erro de lint',
+          })),
+        };
+      },
+    },
+    agent: {
+      run: async (o) => {
+        // The fake agent asks permission like the SDK would, then edits the copy.
+        await o.onToolEvent({
+          tool: 'Read',
+          input: { file_path: join(o.cwd, 'a.txt') },
+          allowed: true,
+        });
+        await o.onToolEvent({
+          tool: 'Bash',
+          input: { command: 'curl evil' },
+          allowed: false,
+          reason: 'ferramenta não permitida: Bash',
+        });
+        if (agentBehavior === 'edit') writeFileSync(join(o.cwd, 'a.txt'), 'um\nbusca literal\n');
+        const summary = await o.runChecks(['lint']);
+        return {
+          stop: 'done',
+          finalText: `Feito. ${summary.slice(0, 40)}`,
+          turns: 5,
+          costUsd: 0.02,
+          inputTokens: 1000,
+          outputTokens: 200,
+        };
+      },
+    },
+    workspace: () => new GitWorkspace(repo, join(repo, '..', `cf-impl-wt-${process.pid}`)),
+  };
+
+  beforeAll(async () => {
+    git(repo, 'init', '-q', '-b', 'main');
+    writeFileSync(join(repo, 'a.txt'), 'um\n');
+    git(repo, 'add', '.');
+    git(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'base');
+    t = await createTestApp((b) =>
+      b
+        .overrideProvider(AGENT_OPS_CLIENT)
+        .useValue({ messages: { create: async (p: Params) => script(p) } })
+        .overrideProvider(IMPLEMENTATION_RUNTIME)
+        .useValue(runtime),
+    );
+  });
+  beforeEach(async () => {
+    await resetDatabase(t.prisma);
+    sandboxRuns.length = 0;
+    agentBehavior = 'edit';
+    checksOk = true;
+    script = happyScript();
+  });
+  afterAll(async () => {
+    await t?.close();
+  });
+
+  /** Admin A approves F1 and gets a proposal; admin B authorizes it. */
+  async function authorizedProposal() {
+    const a = await signedIn(t, Role.ADMIN);
+    const b = await signedIn(t, Role.ADMIN);
+    const worker = t.app.get(AgentOpsWorker);
+    const first = (await a.http.post('/api/v1/agent-ops/requests', { prompt: PROMPT }).expect(202))
+      .body;
+    await worker.runOnce();
+    const f1 = (await a.http.get(`/api/v1/agent-ops/requests/${first.id}`).expect(200)).body
+      .findings[0];
+    await a.http.patch(`/api/v1/agent-ops/findings/${f1.id}`, { decision: 'APPROVED' }).expect(200);
+    script = (p) =>
+      kind(p) === 'planner'
+        ? [
+            tool('submit_proposal', {
+              summary:
+                'Trocar a busca por regex do modelo por busca literal e cobrir com teste de regressão.',
+              files: [
+                {
+                  path: 'apps/api/src/common/ai/repository-sandbox.ts',
+                  change: 'Só searchText.',
+                  isNew: false,
+                },
+              ],
+              steps: [
+                'Remover a busca por regex restante.',
+                'Adicionar teste de padrão patológico.',
+              ],
+              tests: ['Teste de regressão com (a+)+$.'],
+              risks: ['Nenhum consumidor externo.'],
+              rollback: 'Reverter o commit; sem migração de dados.',
+              effort: 'S',
+            }),
+            done('ok'),
+          ][turn(p)]!
+        : happyScript()(p);
+    const pr = (await a.http.post(`/api/v1/agent-ops/findings/${f1.id}/propose`).expect(202)).body;
+    await worker.runOnce();
+    const proposal = (await a.http.get(`/api/v1/agent-ops/requests/${pr.id}`).expect(200)).body
+      .proposal;
+    return { a, b, proposal, worker };
+  }
+
+  it('requires another person to authorize and start, then commits to a local branch only', async () => {
+    const { a, b, proposal, worker } = await authorizedProposal();
+
+    // D9: the approver can neither authorize nor start.
+    const self = await a.http
+      .patch(`/api/v1/agent-ops/proposals/${proposal.id}`, { status: 'AUTHORIZED' })
+      .expect(403);
+    expect(self.body.type).toBe('/problems/segregation-required');
+    await a.http.post(`/api/v1/agent-ops/proposals/${proposal.id}/implement`).expect(409); // not authorized yet
+    await b.http
+      .patch(`/api/v1/agent-ops/proposals/${proposal.id}`, { status: 'AUTHORIZED' })
+      .expect(200);
+    const selfStart = await a.http
+      .post(`/api/v1/agent-ops/proposals/${proposal.id}/implement`)
+      .expect(403);
+    expect(selfStart.body.type).toBe('/problems/segregation-required');
+    const analyst = await signedIn(t, Role.ANALYST);
+    await analyst.http.post(`/api/v1/agent-ops/proposals/${proposal.id}/implement`).expect(403);
+
+    const started = (
+      await b.http.post(`/api/v1/agent-ops/proposals/${proposal.id}/implement`).expect(202)
+    ).body;
+    expect(started.purpose).toBe('IMPLEMENTATION');
+    await b.http.post(`/api/v1/agent-ops/proposals/${proposal.id}/implement`).expect(409);
+    await worker.runOnce();
+
+    const d = (await b.http.get(`/api/v1/agent-ops/requests/${started.id}`).expect(200)).body;
+    expect(d).toMatchObject({
+      status: 'SUCCEEDED',
+      tasks: [{ agentKey: 'implementer', status: 'SUCCEEDED' }],
+      implementation: { status: 'SUCCEEDED', filesChanged: 1, insertions: 1 },
+    });
+    // Agent's own check + final verification by code (all checks).
+    expect(sandboxRuns).toEqual([['lint'], ['typecheck', 'lint', 'unit-tests', 'format']]);
+    expect(d.implementation.checks.every((c: { ok: boolean }) => c.ok)).toBe(true);
+    expect(d.implementation.patch).toContain('+busca literal');
+    // Denied attempts are traced.
+    expect(d.tasks[0].toolCalls.map((c: { tool: string; ok: boolean }) => [c.tool, c.ok])).toEqual([
+      ['Read', true],
+      ['Bash', false],
+    ]);
+    // Local branch with the commit; checkout untouched; no remote.
+    const branch = d.implementation.branch as string;
+    expect(git(repo, 'log', '-1', '--format=%H', branch)).toBe(d.implementation.commitSha);
+    expect(git(repo, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('main');
+    expect(git(repo, 'remote')).toBe('');
+    expect(git(repo, 'worktree', 'list').split('\n')).toHaveLength(1);
+
+    const audit = await t.prisma.auditEvent.findMany({
+      where: {
+        action: { in: ['agent_ops.implementation_started', 'agent_ops.implementation_finished'] },
+      },
+      orderBy: { id: 'asc' },
+    });
+    expect(audit.map((x) => x.action)).toEqual([
+      'agent_ops.implementation_started',
+      'agent_ops.implementation_finished',
+    ]);
+    expect(audit[1]!.after).toMatchObject({
+      status: 'SUCCEEDED',
+      branch,
+      pushed: false,
+      merged: false,
+      deployed: false,
+    });
+    const shown = (await b.http.get(`/api/v1/agent-ops/requests/${proposal.requestId}`).expect(200))
+      .body.proposal;
+    expect(shown.latestRun).toMatchObject({ status: 'SUCCEEDED', branch });
+  });
+
+  it('keeps a branch with failing checks for inspection, and discards attempts without changes', async () => {
+    const { b, proposal, worker } = await authorizedProposal();
+    await b.http
+      .patch(`/api/v1/agent-ops/proposals/${proposal.id}`, { status: 'AUTHORIZED' })
+      .expect(200);
+
+    checksOk = false;
+    const r1 = (
+      await b.http.post(`/api/v1/agent-ops/proposals/${proposal.id}/implement`).expect(202)
+    ).body;
+    await worker.runOnce();
+    const d1 = (await b.http.get(`/api/v1/agent-ops/requests/${r1.id}`).expect(200)).body;
+    expect(d1).toMatchObject({ status: 'PARTIAL', implementation: { status: 'CHECKS_FAILED' } });
+    expect(git(repo, 'branch', '--list', d1.implementation.branch)).toContain('agent/impl-');
+
+    checksOk = true;
+    agentBehavior = 'nothing';
+    const r2 = (
+      await b.http.post(`/api/v1/agent-ops/proposals/${proposal.id}/implement`).expect(202)
+    ).body;
+    await worker.runOnce();
+    const d2 = (await b.http.get(`/api/v1/agent-ops/requests/${r2.id}`).expect(200)).body;
+    expect(d2).toMatchObject({
+      status: 'PARTIAL',
+      implementation: { status: 'NO_CHANGES', branch: null },
+    });
   });
 });

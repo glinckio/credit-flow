@@ -4,7 +4,13 @@ import { AiAnalysisModule } from '../ai-analysis/ai-analysis.module.js';
 import { AgentDataService } from './agent-data.service.js';
 import { AgentOpsController } from './agent-ops.controller.js';
 import { AgentOpsService } from './agent-ops.service.js';
-import { AGENT_OPS_CLIENT, AgentOpsSettings, agentOpsClientFactory } from './agent-ops.settings.js';
+import {
+  AGENT_OPS_CLIENT,
+  AgentOpsSettings,
+  IMPLEMENTATION_RUNTIME,
+  agentOpsClientFactory,
+  implementationRuntimeFactory,
+} from './agent-ops.settings.js';
 import { AgentOpsWorker } from './agent-ops.worker.js';
 
 /**
@@ -22,6 +28,11 @@ import { AgentOpsWorker } from './agent-ops.worker.js';
     AgentOpsWorker,
     AgentDataService,
     { provide: AGENT_OPS_CLIENT, inject: [ConfigService], useFactory: agentOpsClientFactory },
+    {
+      provide: IMPLEMENTATION_RUNTIME,
+      inject: [ConfigService, AgentOpsSettings],
+      useFactory: implementationRuntimeFactory,
+    },
   ],
 })
 export class AgentOpsModule {}

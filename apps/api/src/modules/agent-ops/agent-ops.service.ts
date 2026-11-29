@@ -7,7 +7,9 @@ import {
   type AgentOpsOverview,
   type AgentReport,
   type AgentRequestDetail,
+  type AgentImplementationRunView,
   type AgentProposalView,
+  type ImplementationAvailabilityView,
   type AgentRequestPurpose,
   type AgentRequestSummary,
   type ImplementationPlan,
@@ -18,14 +20,15 @@ import {
   isActiveAgentRequest,
   screenAgentRequestText,
 } from '@creditflow/shared';
-import { HttpStatus, Injectable } from '@nestjs/common';
+import { HttpStatus, Inject, Injectable } from '@nestjs/common';
 import { AppException, Problems } from '../../common/http/app-exception.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../infra/prisma/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
 import type { AuthUser } from '../auth/auth-user.js';
 import { agentByKey } from './agent-registry.js';
-import { AgentOpsSettings } from './agent-ops.settings.js';
+import { AgentOpsSettings, IMPLEMENTATION_RUNTIME } from './agent-ops.settings.js';
+import type { ImplementationRuntime } from './implementation/executor.js';
 
 const ACTIVE = [...ACTIVE_AGENT_REQUEST_STATUSES];
 const startOfUtcDay = (d = new Date()) =>
@@ -68,6 +71,11 @@ type FindingRow = Prisma.AgentFindingGetPayload<{ include: typeof findingInclude
 const proposalInclude = {
   decidedBy: { select: { id: true, name: true } },
   finding: { select: { ref: true, title: true, requestId: true, decision: true } },
+  runs: {
+    orderBy: { createdAt: 'desc' },
+    take: 1,
+    select: { id: true, requestId: true, status: true, branch: true },
+  },
 } satisfies Prisma.AgentImplementationProposalInclude;
 type ProposalRow = Prisma.AgentImplementationProposalGetPayload<{
   include: typeof proposalInclude;
@@ -85,6 +93,7 @@ export class AgentOpsService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly settings: AgentOpsSettings,
+    @Inject(IMPLEMENTATION_RUNTIME) private readonly implementation: ImplementationRuntime | null,
   ) {}
 
   async spentTodayUsd(): Promise<number> {
@@ -150,6 +159,7 @@ export class AgentOpsService {
     rawPrompt: string,
     parentFindingId: string | null,
     purpose: AgentRequestPurpose,
+    afterCreate?: (tx: Prisma.TransactionClient, requestId: string) => Promise<void>,
   ): Promise<AgentRequestDetail> {
     const { available, reason } = this.settings.view();
     if (!available)
@@ -212,6 +222,7 @@ export class AgentOpsService {
             purpose,
           },
         });
+        await afterCreate?.(tx, req.id);
         return req.id;
       });
     } catch (err) {
@@ -283,6 +294,7 @@ export class AgentOpsService {
         },
         findings: { include: findingInclude },
         proposal: { include: proposalInclude },
+        implementation: true,
       },
     });
     if (!row) throw Problems.notFound('Solicitação');
@@ -321,6 +333,7 @@ export class AgentOpsService {
       findings: sortFindings(row.findings.map(toFinding)),
       comparison,
       proposal: row.proposal ? toProposal(row.proposal) : null,
+      implementation: row.implementation ? toRun(row.implementation) : null,
     };
   }
 
@@ -426,6 +439,81 @@ export class AgentOpsService {
    * the recommendation. Executes nothing — there is no executor yet (Phase 6) —
    * and never authorizes merge or deploy.
    */
+  /** Phase 6: whether implementations can run here (API key, Docker, sandbox image). */
+  async implementationAvailability(): Promise<ImplementationAvailabilityView> {
+    const base = this.settings.view();
+    if (!base.available) return { available: false, reason: base.reason, sandboxImage: '' };
+    if (!this.implementation)
+      return {
+        available: false,
+        reason: 'Defina ANTHROPIC_API_KEY no ambiente da API.',
+        sandboxImage: '',
+      };
+    const s = await this.implementation.sandbox.available();
+    return { available: s.ok, reason: s.reason, sandboxImage: s.image };
+  }
+
+  /**
+   * Phase 6 (D3 Docker, D4 Agent SDK, D6 local branch, D9 segregation): runs
+   * an AUTHORIZED proposal. The agent edits an isolated copy, checks run in a
+   * network-less sandbox, the result is a LOCAL branch. Never pushes, merges
+   * or deploys. Whoever approved the recommendation cannot start it.
+   */
+  async implement(actor: AuthUser, proposalId: string): Promise<AgentRequestDetail> {
+    const proposal = await this.prisma.agentImplementationProposal.findUnique({
+      where: { id: proposalId },
+      include: { finding: true },
+    });
+    if (!proposal) throw Problems.notFound('Proposta');
+    if (proposal.status !== 'AUTHORIZED')
+      throw Problems.conflict(
+        'proposal-not-authorized',
+        'A implementação desta proposta não foi autorizada',
+      );
+    if (proposal.finding.decision !== 'APPROVED')
+      throw Problems.conflict('finding-not-approved', 'A recomendação não está mais aprovada');
+    if (proposal.finding.decidedById === actor.id) throw segregation('iniciar a implementação');
+    const availability = await this.implementationAvailability();
+    if (!availability.available)
+      throw new AppException(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        'implementation-unavailable',
+        'Implementação indisponível',
+        availability.reason ?? undefined,
+      );
+    try {
+      return await this.enqueue(
+        actor,
+        `Implementar a proposta autorizada da recomendação ${proposal.finding.ref} ("${proposal.finding.title}") num branch local.`,
+        proposal.findingId,
+        'IMPLEMENTATION',
+        async (tx, requestId) => {
+          await tx.agentImplementationRun.create({ data: { requestId, proposalId } });
+          await this.audit.record(tx, {
+            actorId: actor.id,
+            action: 'agent_ops.implementation_started',
+            entityType: 'AgentImplementationProposal',
+            entityId: proposalId,
+            after: {
+              requestId,
+              sandboxImage: availability.sandboxImage,
+              pushed: false,
+              merged: false,
+              deployed: false,
+            },
+          });
+        },
+      );
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002')
+        throw Problems.conflict(
+          'implementation-in-progress',
+          'Esta proposta já tem uma implementação em andamento',
+        );
+      throw err;
+    }
+  }
+
   async decideProposal(
     actor: AuthUser,
     id: string,
@@ -434,9 +522,12 @@ export class AgentOpsService {
   ): Promise<AgentProposalView> {
     const existing = await this.prisma.agentImplementationProposal.findUnique({
       where: { id },
-      include: { finding: { select: { decision: true } } },
+      include: { finding: { select: { decision: true, decidedById: true } } },
     });
     if (!existing) throw Problems.notFound('Proposta');
+    // D9: who approved the recommendation cannot authorize its implementation.
+    if (status === 'AUTHORIZED' && existing.finding.decidedById === actor.id)
+      throw segregation('autorizar a implementação');
     if (status === 'AUTHORIZED' && existing.finding.decision !== 'APPROVED')
       throw Problems.conflict(
         'finding-not-approved',
@@ -619,6 +710,41 @@ function toFinding(f: FindingRow): AgentFindingView {
   };
 }
 
+function segregation(what: string): AppException {
+  return new AppException(
+    HttpStatus.FORBIDDEN,
+    'segregation-required',
+    'Outra pessoa precisa fazer este passo',
+    `Quem aprovou a recomendação não pode ${what} (segregação de funções, decisão D9).`,
+  );
+}
+
+function toRun(r: {
+  id: string;
+  requestId: string;
+  proposalId: string;
+  status: AgentImplementationRunView['status'];
+  branch: string | null;
+  baseCommit: string | null;
+  commitSha: string | null;
+  filesChanged: number;
+  insertions: number;
+  deletions: number;
+  diffStat: string | null;
+  patch: string | null;
+  checks: unknown;
+  errorCode: string | null;
+  createdAt: Date;
+  finishedAt: Date | null;
+}): AgentImplementationRunView {
+  return {
+    ...r,
+    checks: (r.checks as AgentImplementationRunView['checks'] | null) ?? [],
+    createdAt: r.createdAt.toISOString(),
+    finishedAt: iso(r.finishedAt),
+  };
+}
+
 function toProposal(p: ProposalRow): AgentProposalView {
   return {
     id: p.id,
@@ -632,6 +758,7 @@ function toProposal(p: ProposalRow): AgentProposalView {
     decidedBy: p.decidedBy,
     decidedAt: iso(p.decidedAt),
     createdAt: p.createdAt.toISOString(),
+    latestRun: p.runs[0] ?? null,
   };
 }
 

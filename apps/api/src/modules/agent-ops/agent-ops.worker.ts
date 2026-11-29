@@ -11,7 +11,13 @@ import { SHUTDOWN_GRACE_MS, settlesWithin, startLeaseHeartbeat } from '../../com
 import type { Env } from '../../config/env.js';
 import { PrismaService } from '../../infra/prisma/prisma.service.js';
 import { AgentDataService } from './agent-data.service.js';
-import { AGENT_OPS_CLIENT, type AgentOpsClient, AgentOpsSettings } from './agent-ops.settings.js';
+import {
+  AGENT_OPS_CLIENT,
+  type AgentOpsClient,
+  AgentOpsSettings,
+  IMPLEMENTATION_RUNTIME,
+} from './agent-ops.settings.js';
+import type { ImplementationRuntime } from './implementation/executor.js';
 import { finish, orchestrate } from './orchestrator.js';
 
 /**
@@ -50,6 +56,7 @@ export class AgentOpsWorker implements OnApplicationBootstrap, OnModuleDestroy {
     private readonly settings: AgentOpsSettings,
     private readonly data: AgentDataService,
     @Inject(AGENT_OPS_CLIENT) private readonly client: AgentOpsClient,
+    @Inject(IMPLEMENTATION_RUNTIME) private readonly implementation: ImplementationRuntime | null,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -120,6 +127,7 @@ export class AgentOpsWorker implements OnApplicationBootstrap, OnModuleDestroy {
           client: this.client,
           sourceDir: this.settings.sourceDir(),
           data: this.data,
+          implementation: this.implementation,
           requestTimeoutMs: PER_REQUEST_TIMEOUT_MS,
           signal: this.shutdown.signal,
         },

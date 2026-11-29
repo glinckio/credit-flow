@@ -79,6 +79,8 @@ export const AgentRequestPurpose = {
   ANALYSIS: 'ANALYSIS',
   FOLLOW_UP: 'FOLLOW_UP',
   PROPOSAL: 'PROPOSAL',
+  /** Phase 6: implement an authorized proposal in a sandbox, on a local branch. */
+  IMPLEMENTATION: 'IMPLEMENTATION',
 } as const;
 export type AgentRequestPurpose = ValueOf<typeof AgentRequestPurpose>;
 
@@ -93,6 +95,62 @@ export const ImplementationProposalStatus = {
   DECLINED: 'DECLINED',
 } as const;
 export type ImplementationProposalStatus = ValueOf<typeof ImplementationProposalStatus>;
+
+/** Phase 6 outcome. Never pushed, merged or deployed. */
+export const ImplementationRunStatus = {
+  QUEUED: 'QUEUED',
+  RUNNING: 'RUNNING',
+  /** Committed to a local branch and every check passed. */
+  SUCCEEDED: 'SUCCEEDED',
+  /** Committed to a local branch, but some check failed (kept for inspection). */
+  CHECKS_FAILED: 'CHECKS_FAILED',
+  /** The agent changed nothing (branch discarded). */
+  NO_CHANGES: 'NO_CHANGES',
+  FAILED: 'FAILED',
+} as const;
+export type ImplementationRunStatus = ValueOf<typeof ImplementationRunStatus>;
+
+export const IMPLEMENTATION_RUN_STATUS_LABELS: Readonly<Record<ImplementationRunStatus, string>> = {
+  QUEUED: 'Na fila',
+  RUNNING: 'Implementando no sandbox',
+  SUCCEEDED: 'Branch local pronto (verificações ok)',
+  CHECKS_FAILED: 'Branch local com verificações falhando',
+  NO_CHANGES: 'Nenhuma alteração',
+  FAILED: 'Falhou',
+};
+
+export interface SandboxCheckView {
+  name: string;
+  ok: boolean;
+  exitCode: number | null;
+  durationMs: number;
+  outputTail: string;
+}
+
+export interface AgentImplementationRunView {
+  id: string;
+  requestId: string;
+  proposalId: string;
+  status: ImplementationRunStatus;
+  branch: string | null;
+  baseCommit: string | null;
+  commitSha: string | null;
+  filesChanged: number;
+  insertions: number;
+  deletions: number;
+  diffStat: string | null;
+  patch: string | null;
+  checks: SandboxCheckView[];
+  errorCode: string | null;
+  createdAt: string;
+  finishedAt: string | null;
+}
+
+export interface ImplementationAvailabilityView {
+  available: boolean;
+  reason: string | null;
+  sandboxImage: string;
+}
 
 export const PROPOSAL_STATUS_LABELS: Readonly<Record<ImplementationProposalStatus, string>> = {
   PROPOSED: 'Aguardando autorização',
@@ -132,6 +190,13 @@ export interface AgentProposalView {
   decidedBy: { id: string; name: string } | null;
   decidedAt: string | null;
   createdAt: string;
+  /** Latest implementation run of this proposal (Phase 6). */
+  latestRun: {
+    id: string;
+    requestId: string;
+    status: ImplementationRunStatus;
+    branch: string | null;
+  } | null;
 }
 
 export const AGENT_SEVERITY_LABELS: Readonly<Record<AgentFindingSeverity, string>> = {
@@ -362,6 +427,8 @@ export interface AgentRequestDetail extends AgentRequestSummary {
   comparison: AgentRunComparison | null;
   /** Phase 5: the proposal written by this request (purpose PROPOSAL). */
   proposal: AgentProposalView | null;
+  /** Phase 6: the implementation run of this request (purpose IMPLEMENTATION). */
+  implementation: AgentImplementationRunView | null;
 }
 
 /** Earlier finding referenced by a comparison. */
@@ -421,4 +488,5 @@ export const AGENT_OPS_SHARED_ENUMS = {
   RecommendationDecision,
   AgentRequestPurpose,
   ImplementationProposalStatus,
+  ImplementationRunStatus,
 } as const;

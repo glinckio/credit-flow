@@ -611,6 +611,17 @@ enum AgentRequestPurpose {
   ANALYSIS
   FOLLOW_UP
   PROPOSAL
+  IMPLEMENTATION
+}
+
+/// Phase 6: outcome of an implementation run (local branch only; never pushed).
+enum ImplementationRunStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  CHECKS_FAILED
+  NO_CHANGES
+  FAILED
 }
 
 /// Phase 5: a proposal is only text. AUTHORIZED is the "implementation authorized"
@@ -656,6 +667,7 @@ model AgentRequest {
   parentFinding     AgentFinding?                @relation("AgentRequestParentFinding", fields: [parentFindingId], references: [id], onDelete: Restrict)
   recurrences       AgentFindingRecurrence[]
   proposal          AgentImplementationProposal?
+  implementation    AgentImplementationRun?
   requestedBy       User                         @relation("AgentRequestRequestedBy", fields: [requestedById], references: [id], onDelete: Restrict)
   cancelRequestedBy User?                        @relation("AgentRequestCancelledBy", fields: [cancelRequestedById], references: [id], onDelete: Restrict)
   tasks             AgentTask[]
@@ -783,14 +795,43 @@ model AgentImplementationProposal {
   decidedAt    DateTime?                    @map("decided_at") @db.Timestamptz(3)
   createdAt    DateTime                     @default(now()) @map("created_at") @db.Timestamptz(3)
 
-  request   AgentRequest @relation(fields: [requestId], references: [id], onDelete: Restrict)
-  task      AgentTask    @relation(fields: [taskId], references: [id], onDelete: Restrict)
-  finding   AgentFinding @relation(fields: [findingId], references: [id], onDelete: Restrict)
-  decidedBy User?        @relation(fields: [decidedById], references: [id], onDelete: Restrict)
+  request   AgentRequest             @relation(fields: [requestId], references: [id], onDelete: Restrict)
+  task      AgentTask                @relation(fields: [taskId], references: [id], onDelete: Restrict)
+  finding   AgentFinding             @relation(fields: [findingId], references: [id], onDelete: Restrict)
+  decidedBy User?                    @relation(fields: [decidedById], references: [id], onDelete: Restrict)
+  runs      AgentImplementationRun[]
 
   @@index([findingId])
   @@index([status])
   @@map("agent_implementation_proposals")
+}
+
+/// Phase 6: an authorized proposal implemented in an isolated working copy, checked
+/// in a network-less Docker sandbox and committed to a LOCAL branch for human review.
+model AgentImplementationRun {
+  id           String                  @id @default(uuid()) @db.Uuid
+  requestId    String                  @unique @map("request_id") @db.Uuid
+  proposalId   String                  @map("proposal_id") @db.Uuid
+  status       ImplementationRunStatus @default(QUEUED)
+  branch       String?
+  baseCommit   String?                 @map("base_commit")
+  commitSha    String?                 @map("commit_sha")
+  filesChanged Int                     @default(0) @map("files_changed")
+  insertions   Int                     @default(0)
+  deletions    Int                     @default(0)
+  diffStat     String?                 @map("diff_stat")
+  patch        String?
+  /// CheckResult[] of the final verification (run by code, not by the agent).
+  checks       Json?
+  errorCode    String?                 @map("error_code")
+  createdAt    DateTime                @default(now()) @map("created_at") @db.Timestamptz(3)
+  finishedAt   DateTime?               @map("finished_at") @db.Timestamptz(3)
+
+  request  AgentRequest                @relation(fields: [requestId], references: [id], onDelete: Restrict)
+  proposal AgentImplementationProposal @relation(fields: [proposalId], references: [id], onDelete: Restrict)
+
+  @@index([proposalId])
+  @@map("agent_implementation_runs")
 }
 
 // ─────────────────────────────── Audit ───────────────────────────────

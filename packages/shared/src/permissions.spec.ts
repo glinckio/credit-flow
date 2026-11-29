@@ -34,6 +34,7 @@ const EXPECTED: Record<Permission, Record<Role, boolean>> = {
   'agent_ops.request': { ADMIN: true, ANALYST: false, OPERATOR: false },
   'agent_ops.review': { ADMIN: true, ANALYST: false, OPERATOR: false },
   'agent_ops.authorize_implementation': { ADMIN: true, ANALYST: false, OPERATOR: false },
+  'agent_ops.execute_implementation': { ADMIN: true, ANALYST: false, OPERATOR: false },
 };
 
 describe('permission matrix', () => {

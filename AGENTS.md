@@ -22,8 +22,9 @@ Vale para qualquer agente que leia ou altere este código (Claude Code, agentes 
 
 ## Agentes do produto
 
-| Agente               | Onde                               | Pode                                                               | Não pode                          |
-| -------------------- | ---------------------------------- | ------------------------------------------------------------------ | --------------------------------- |
-| Extrator / narrativa | `apps/api/src/modules/ai-analysis` | 1 chamada estruturada, sem ferramentas                             | decidir, escrever dados oficiais  |
-| Agentes por papel    | `apps/api/agents`                  | usar a API com a sessão do papel, em banco isolado                 | tocar o banco de desenvolvimento  |
-| Agentic Operations   | `apps/api/src/modules/agent-ops`   | orquestrador + especialistas: ler o repositório, registrar achados | alterar código, dados ou decisões |
+| Agente               | Onde                               | Pode                                                                         | Não pode                                       |
+| -------------------- | ---------------------------------- | ---------------------------------------------------------------------------- | ---------------------------------------------- |
+| Extrator / narrativa | `apps/api/src/modules/ai-analysis` | 1 chamada estruturada, sem ferramentas                                       | decidir, escrever dados oficiais               |
+| Agentes por papel    | `apps/api/agents`                  | usar a API com a sessão do papel, em banco isolado                           | tocar o banco de desenvolvimento               |
+| Agentic Operations   | `apps/api/src/modules/agent-ops`   | orquestrador + especialistas: ler o repositório, registrar achados           | alterar código, dados ou decisões              |
+| Implementador        | `agent-ops/implementation`         | editar uma cópia isolada; verificar no sandbox Docker sem rede; branch local | shell, rede, push, merge, deploy, dependências |

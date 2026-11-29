@@ -226,6 +226,36 @@ export class AgentOpsController {
     return this.service.propose(actor, id);
   }
 
+  @Get('implementation/availability')
+  @RequirePermissions(Permission.AGENT_OPS_READ)
+  @ApiOperation({
+    summary: 'Se a implementação pode rodar aqui (chave, Docker, imagem do sandbox)',
+  })
+  implementationAvailability() {
+    return this.service.implementationAvailability();
+  }
+
+  @Post('proposals/:id/implement')
+  @HttpCode(202)
+  @RequirePermissions(Permission.AGENT_OPS_EXECUTE_IMPLEMENTATION)
+  @ApiOperation({
+    summary: 'Implementar uma proposta AUTORIZADA num branch local (tem custo)',
+    description:
+      'O agente edita uma cópia isolada (git worktree); typecheck, lint, testes unitários e formatação rodam num container Docker sem rede; o resultado é um commit num branch LOCAL. Nunca faz push, merge ou deploy. Quem aprovou a recomendação não pode iniciar.',
+  })
+  @ApiAcceptedResponse({ description: 'Solicitação na fila.' })
+  @ApiConflictResponse({
+    description:
+      '`proposal-not-authorized`, `finding-not-approved`, `implementation-in-progress`, `agent-request-in-progress` ou `agent-ops-daily-budget`.',
+  })
+  @ApiServiceUnavailableResponse({ description: '`implementation-unavailable`.' })
+  implement(
+    @CurrentUser() actor: AuthUser,
+    @Param('id', new UuidParamPipe('Proposta')) id: string,
+  ) {
+    return this.service.implement(actor, id);
+  }
+
   @Patch('proposals/:id')
   @RequirePermissions(Permission.AGENT_OPS_AUTHORIZE_IMPLEMENTATION)
   @ApiOperation({

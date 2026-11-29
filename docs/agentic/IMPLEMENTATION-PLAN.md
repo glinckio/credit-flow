@@ -227,10 +227,19 @@ flowchart TB
 - [x] Migration `agent_ops_proposals` (`purpose` com CHECK de coerência com o achado de origem; `agent_implementation_proposals` com CHECK de decisão).
 - **Aceite:** ✅ permissões (analista 403 ao autorizar; botão oculto sem permissão), ✅ separação dos degraus (proposta só para aprovada; autorização separada e bloqueada se a recomendação deixar de estar aprovada; auditoria sem merge/deploy), ✅ planejador nunca oferecido ao orquestrador, ✅ validação da proposta.
 
-### Fase 6 — Implementação em ambiente isolado + Pull Request ⏸️
+### Fase 6 — Implementação em ambiente isolado (branch local) ✅
 
-- **Bloqueada até:** D3 (ambiente isolado), D4 (SDK/plataforma), D6 (credenciais GitHub de escopo mínimo) e autorização explícita do usuário.
-- Execução em sandbox descartável (container/worktree sem segredos de produção), testes obrigatórios antes de abrir PR, PR sempre em rascunho para revisão humana. **Nunca** merge nem deploy automáticos.
+- **Decisões do usuário (28/11/2026):** **D3 = container Docker**, **D4 = Claude Agent SDK**, **D6 = branch local, sem GitHub** (o usuário abre o PR), **D9 = outra pessoa** (quem aprovou a recomendação não autoriza nem inicia a implementação).
+- [x] `POST /agent-ops/proposals/:id/implement` (nova permissão `agent_ops.execute_implementation`): só proposta **AUTHORIZED**, recomendação ainda aprovada, iniciada por quem **não** aprovou a recomendação (403 `segregation-required`); uma implementação ativa por proposta (índice parcial); mesmos tetos de custo e prazo.
+- [x] D9 também no degrau anterior: quem aprovou a recomendação não pode autorizar a implementação.
+- [x] **Cópia isolada:** `git worktree` num branch novo `agent/impl-<ref>-<id>` a partir do HEAD, em `var/agent-worktrees`; hooks do git desligados (nada do repositório roda no host); commit feito pelo código com autor "CreditFlow Agentic Ops"; cópia removida; **nenhum push, fetch, merge ou deploy**. Sem alterações → branch descartado.
+- [x] **Agente (Claude Agent SDK 0.3.332):** ferramentas embutidas só `Read/Edit/Write/Glob/Grep` (sem Bash, web ou subagentes); `canUseTool` libera apenas caminhos dentro da cópia (escrita nunca em `.git`, `.github`, `.claude`, `infra`, `var`, dependências ou segredos); `settingSources: []`, sessão não persistida, ambiente mínimo (só PATH/HOME/… e a chave do modelo — sem `DATABASE_URL`); limites de turnos, US$ (`maxBudgetUsd`), prazo e cancelamento (`abortController`). Toda chamada de ferramenta, permitida ou negada, vai para o trace.
+- [x] **Sandbox Docker** (`infra/agent-sandbox/Dockerfile`, `pnpm --filter @creditflow/api sandbox:build`): dependências instaladas na imagem (único momento com rede); em execução `--network none`, `--cap-drop ALL`, `no-new-privileges`, usuário sem privilégio, CPU/memória/processos limitados, código montado **somente leitura** e copiado para dentro; só as verificações fixas (`typecheck`, `lint`, `unit-tests`, `format`); lockfile diferente do da imagem → falha de preparação (agentes não mudam dependências).
+- [x] O agente usa `run_checks` (ferramenta MCP própria → sandbox) durante o trabalho; ao final, **o código** roda todas as verificações de novo e grava o resultado — a palavra do agente não conta.
+- [x] Resultados: `SUCCEEDED` (branch + verificações ok), `CHECKS_FAILED` (branch mantido para inspeção), `NO_CHANGES`, `FAILED`. Auditoria `agent_ops.implementation_started` / `implementation_finished` com `pushed/merged/deployed = false`.
+- [x] Painel: "Implementar num branch local" (com confirmação explicando sandbox e branch local, desabilitado se o sandbox estiver indisponível), card da implementação (branch, commit, verificações com saída das falhas, diff), selo da última implementação na proposta.
+- **Aceite:** ✅ integração com git real (repositório temporário) e sandbox/agente simulados: segregação D9 nos dois degraus, permissão, uma ativa por proposta, branch local com commit, checkout intacto, sem remoto, worktree removido, trace com tentativa negada, verificação final pelo código, `CHECKS_FAILED` mantém branch, `NO_CHANGES` descarta; ✅ unidade (política de ferramentas, ambiente sem segredos, script do sandbox, workspace git); ✅ smoke do **sandbox real** (ver registro). **Rodada real do agente: não feita** (paga — exige sua autorização).
+- **Fora de escopo (decisão D6):** abrir PR no GitHub. Exigirá credencial de escopo mínimo e nova autorização.
 
 ---
 
@@ -263,13 +272,13 @@ flowchart TB
 | --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- | ---------------------------------------------- |
 | D1  | Agentic Ops e builder em **produção**: código-fonte vai ao provedor. Padrão adotado: `AGENT_OPS_ENABLED` desligado quando `NODE_ENV=production`, a menos que explicitamente ligado. Confirmar se o builder deve seguir o mesmo padrão (muda comportamento atual do ADR-0012). | Usuário (produto/segurança) | Fase 2 (parte)                                 |
 | D2  | Valores de teto: por pedido (padrão US$ 0,50) e diário (padrão US$ 2,00); orçamento mensal para agendamentos.                                                                                                                                                                 | Usuário (custo)             | Fase 4                                         |
-| D3  | Ambiente isolado para implementação (container local, CI efêmero, Managed Agents).                                                                                                                                                                                            | Usuário                     | Fase 6                                         |
-| D4  | Plataforma do agente implementador (loop próprio + ferramentas de edição vs. Agent SDK vs. Managed Agents).                                                                                                                                                                   | Arquitetura + usuário       | Fase 6                                         |
+| D3  | ✅ Decidido (28/11/2026): container Docker sem rede.                                                                                                                                                                                                                          | Usuário                     | —                                              |
+| D4  | ✅ Decidido (28/11/2026): Claude Agent SDK, com ferramentas restritas e sandbox para execução.                                                                                                                                                                                | Usuário                     | —                                              |
 | D5  | **Autorizar uma rodada real paga** de Agentic Operations para medir a qualidade dos especialistas (teto sugerido: US$ 0,50).                                                                                                                                                  | Usuário (custo)             | Medição de qualidade da Fase 1 (não a entrega) |
 | D8  | Teto diário de custo também para a análise de IA do crédito: ao atingir, a análise automática da 1ª revisão não rodaria e o reprocessar seria recusado. Hoje há só teto por execução.                                                                                         | Usuário (produto/custo)     | —                                              |
-| D9  | Segregação: hoje o mesmo admin pode aprovar a recomendação e autorizar a implementação (permissões separadas, ambas do admin). Exigir pessoas diferentes?                                                                                                                     | Usuário (governança)        | Fase 6                                         |
+| D9  | ✅ Decidido (28/11/2026): outra pessoa — quem aprovou a recomendação não autoriza nem inicia a implementação.                                                                                                                                                                 | Usuário                     | —                                              |
 | D7  | Remover as tabelas `builder_runs`/`builder_insights` (perde o histórico de insights; irreversível sem backup). Hoje ficam como histórico, sem código que as use.                                                                                                              | Usuário                     | —                                              |
-| D6  | Credenciais GitHub com escopo mínimo (só PR em rascunho).                                                                                                                                                                                                                     | Usuário                     | Fase 6                                         |
+| D6  | ✅ Decidido (28/11/2026): branch local, sem credenciais GitHub. Abrir PR automaticamente exigirá nova decisão.                                                                                                                                                                | Usuário                     | —                                              |
 | R1  | Qualidade dos achados do Haiku 5.5 em análise ampla pode ser rasa/repetitiva. Mitigação: objetivos focados por especialista, dedup, revisão humana; medir com D5.                                                                                                             | —                           | —                                              |
 | R2  | ~~Worker no processo da API~~ — resolvido na Fase 2 (processo separado opcional; padrão continua em processo para não mudar o `pnpm dev`).                                                                                                                                    | —                           | —                                              |
 | R3  | ~~`structuredCall` em `ai-analysis/provider`~~ — movido para `src/common/ai` na Fase 2.                                                                                                                                                                                       | —                           | —                                              |
@@ -404,3 +413,34 @@ Os totais da Fase 2 já descontam os testes removidos com o builder. Novos: help
 | `pnpm build`            | ✅                                     |
 
 **Fase 6 continua bloqueada** até as decisões D3 (ambiente isolado), D4 (plataforma do agente implementador), D6 (credenciais GitHub de escopo mínimo) e D9 (segregação), além de autorização explícita sua para começar.
+
+### 28/11/2026 — Fase 6 (implementação em sandbox, branch local) ✅
+
+**Decisões do usuário:** D3 Docker, D4 Claude Agent SDK, D6 branch local, D9 outra pessoa.
+
+**Entregue:** `implementation/{agent,executor,sandbox,workspace}.ts`; migration `agent_ops_implementation` (purpose `IMPLEMENTATION`, `agent_implementation_runs` com índice de uma ativa por proposta e CHECKs); permissão `agent_ops.execute_implementation`; D9 nos degraus "autorizar" e "iniciar"; `POST /proposals/:id/implement` e `GET /implementation/availability`; telas; imagem `infra/agent-sandbox/Dockerfile` + `sandbox:build`. Dependências novas: `@anthropic-ai/claude-agent-sdk` 0.3.332 e `zod` 4.
+
+**Smoke do sandbox real** (sem modelo, sem custo), sobre o checkout montado somente leitura: preparação ok; **typecheck ✓ (25 s), lint ✓ (12 s), testes unitários ✓ (47 s), format ✓ (7 s) — 97 s no total**. Verificado à parte: `touch /src/x` → "Read-only file system"; acesso HTTPS → `EAI_AGAIN` (sem rede); usuário `node`; `.env` removido da cópia.
+
+**Problemas encontrados no caminho (todos resolvidos e cobertos):**
+
+1. `pnpm install --offline` do pnpm 11 ainda busca metadados no registro (idade mínima de publicação) e travava sem rede → dependências passaram a ser **instaladas na imagem**; no container só se copia o código; lockfile diferente → falha proposital.
+2. `tar` excluía só o `node_modules` da raiz; junções do Windows dos pacotes sobrescreviam os do container → exclusão em qualquer nível (+ `dist`, `var`, código gerado).
+3. Prisma tentava baixar o `schema-engine` sem rede → engines e `openssl` baixados no build.
+4. Teste meu dependia de caminho do Windows (pego pelo sandbox Linux) → corrigido.
+5. Faltava `git` na imagem para os testes do workspace → adicionado.
+6. Montando o checkout principal, o `.env` entraria na cópia (na execução real a cópia vem do git, sem `.env`) → a cópia agora remove `.env*` (exceto `.env.example`) e chaves.
+
+| Comando                 | Fase 6                                 |
+| ----------------------- | -------------------------------------- |
+| `pnpm typecheck`        | ✅                                     |
+| `pnpm lint`             | ✅                                     |
+| `pnpm format:check`     | ✅                                     |
+| `pnpm test`             | ✅ 549 (shared 292 · api 166 · web 91) |
+| `pnpm test:integration` | ✅ 153 (12 arquivos)                   |
+| `pnpm build`            | ✅                                     |
+| Sandbox real (Docker)   | ✅ 4/4 verificações, sem rede          |
+
+**Não verificado:** uma implementação real pelo agente (Agent SDK + modelo) — é paga e precisa da sua autorização; também precisa de um **segundo admin** (D9). Tempo de uma execução real: agente + ~1,5 min por `run_checks` + ~1,5 min da verificação final.
+
+**Todas as fases do plano estão concluídas.** Próximos passos possíveis, cada um exigindo decisão: abrir PR em rascunho no GitHub (credencial mínima, D6 revisitada), agendamento (D2), trava de dados em produção (D1), teto diário da IA de crédito (D8), remover tabelas do builder (D7).

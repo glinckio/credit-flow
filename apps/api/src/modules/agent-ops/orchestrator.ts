@@ -21,6 +21,7 @@ import {
 import type { AgentDataSource } from './agent-data.service.js';
 import { buildTaskMessage } from './context.js';
 import { type DedupCandidate, duplicateMessage, findDuplicate } from './dedup.js';
+import { type ImplementationRuntime, executeImplementation } from './implementation/executor.js';
 import type { ProposalSink } from './proposal.js';
 import {
   type FindingForReport,
@@ -65,6 +66,7 @@ type Db = Pick<
   | 'agentFinding'
   | 'agentFindingRecurrence'
   | 'agentImplementationProposal'
+  | 'agentImplementationRun'
   | 'auditEvent'
   | '$transaction'
 >;
@@ -83,6 +85,8 @@ export interface OrchestratorDeps {
    * keeping what was found. Never resumed (no automatic retry).
    */
   signal?: AbortSignal;
+  /** Phase 6: sandbox, implementation agent and git workspace; null when unavailable. */
+  implementation?: ImplementationRuntime | null;
 }
 
 const ACTIVE = ACTIVE_AGENT_REQUEST_STATUSES;
@@ -146,7 +150,86 @@ export async function orchestrate(deps: OrchestratorDeps, requestId: string): Pr
     usage.costUsd += cost;
   };
 
+  /** Phase 6: no planner, no specialists — the executor drives one sandboxed agent. */
+  const runImplementation = async () => {
+    await setStatus(AgentRequestStatus.RUNNING, {
+      planSource: 'DETERMINISTIC',
+      planSummary:
+        'Implementação da proposta autorizada em cópia isolada; verificações no sandbox; resultado num branch local.',
+    });
+    if (!deps.implementation) {
+      await db.agentImplementationRun.updateMany({
+        where: { requestId, status: { in: ['QUEUED', 'RUNNING'] } },
+        data: { status: 'FAILED', errorCode: 'implementation-unavailable', finishedAt: new Date() },
+      });
+      await finish(deps, requestId, 'FAILED', 'implementation-unavailable', usage);
+      return;
+    }
+    // Admin cancellation is a database flag: polled into an AbortSignal.
+    const cancel = new AbortController();
+    const poll = setInterval(() => {
+      void cancelRequested().then(
+        (c) => c && cancel.abort(),
+        () => undefined,
+      );
+    }, 3000);
+    const signal = deps.signal ? AbortSignal.any([cancel.signal, deps.signal]) : cancel.signal;
+    try {
+      const out = await executeImplementation({
+        db,
+        runtime: deps.implementation,
+        repoRoot: deps.sourceDir,
+        model,
+        requestId,
+        maxTurns: Math.min(100, req.maxTurnsPerTask * 3),
+        maxBudgetUsd: maxCost,
+        deadlineAt,
+        signal,
+      });
+      addUsage(out.usage.inputTokens, out.usage.outputTokens, out.usage.costUsd);
+      const run = await db.agentImplementationRun.findUnique({ where: { requestId } });
+      await db.auditEvent.create({
+        data: {
+          actorId: null,
+          action: 'agent_ops.implementation_finished',
+          entityType: 'AgentImplementationRun',
+          entityId: run?.id ?? requestId,
+          after: {
+            status: run?.status ?? out.status,
+            branch: run?.branch ?? null,
+            commitSha: run?.commitSha ?? null,
+            checks: ((run?.checks ?? []) as Array<{ name: string; ok: boolean }>).map(
+              (c) => `${c.name}=${c.ok ? 'ok' : 'fail'}`,
+            ),
+            // Phase 6 never leaves the machine and never integrates.
+            pushed: false,
+            merged: false,
+            deployed: false,
+          },
+        },
+      });
+      if (deps.signal?.aborted) await finish(deps, requestId, 'FAILED', 'shutdown', usage);
+      else if (out.status === 'CANCELLED') await finish(deps, requestId, 'CANCELLED', null, usage);
+      else if (out.status === 'FAILED')
+        await finish(deps, requestId, 'FAILED', out.errorCode, usage);
+      else
+        await finish(
+          deps,
+          requestId,
+          out.status === 'SUCCEEDED' ? 'SUCCEEDED' : 'PARTIAL',
+          null,
+          usage,
+        );
+    } finally {
+      clearInterval(poll);
+    }
+  };
+
   try {
+    if (req.purpose === 'IMPLEMENTATION') {
+      await runImplementation();
+      return;
+    }
     // ─────────────────────────────── plan ───────────────────────────────
     await setStatus(AgentRequestStatus.PLANNING);
     if (await stopRequested()) {

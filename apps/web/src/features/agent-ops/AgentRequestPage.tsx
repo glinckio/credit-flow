@@ -1,6 +1,9 @@
 import {
   type AgentRequestDetail,
+  type AgentImplementationRunView,
   type AgentProposalView,
+  IMPLEMENTATION_RUN_STATUS_LABELS,
+  type ImplementationAvailabilityView,
   type AgentRunComparison,
   PROPOSAL_STATUS_LABELS,
   type ImplementationProposalStatus,
@@ -13,14 +16,15 @@ import {
   isActiveAgentRequest,
 } from '@creditflow/shared';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Ban, Check, RotateCcw, X } from 'lucide-react';
+import { ArrowLeft, Ban, Check, GitBranch, RotateCcw, X } from 'lucide-react';
 import { useState } from 'react';
-import { Link, useParams } from 'react-router';
+import { Link, useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
 import { ErrorState } from '@/app/pages/ErrorState';
 import { PageHeader } from '@/components/page-header';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
+import { Dialog } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -40,6 +44,7 @@ export function AgentRequestPage() {
   const canReview = me?.permissions.includes(Permission.AGENT_OPS_REVIEW) ?? false;
   const canAuthorize =
     me?.permissions.includes(Permission.AGENT_OPS_AUTHORIZE_IMPLEMENTATION) ?? false;
+  const canExecute = me?.permissions.includes(Permission.AGENT_OPS_EXECUTE_IMPLEMENTATION) ?? false;
 
   const req = useQuery({
     queryKey: agentOpsKeys.request(id),
@@ -156,7 +161,11 @@ export function AgentRequestPage() {
           </Alert>
         )}
 
-        {r.proposal && <ProposalCard proposal={r.proposal} canAuthorize={canAuthorize} />}
+        {r.proposal && (
+          <ProposalCard proposal={r.proposal} canAuthorize={canAuthorize} canExecute={canExecute} />
+        )}
+
+        {r.implementation && <ImplementationCard run={r.implementation} />}
 
         {r.comparison && r.purpose !== 'PROPOSAL' && <ComparisonCard comparison={r.comparison} />}
 
@@ -354,11 +363,31 @@ function ComparisonCard({ comparison: c }: { comparison: AgentRunComparison }) {
 function ProposalCard({
   proposal: p,
   canAuthorize,
+  canExecute,
 }: {
   proposal: AgentProposalView;
   canAuthorize: boolean;
+  canExecute: boolean;
 }) {
   const qc = useQueryClient();
+  const navigate = useNavigate();
+  const [confirmingRun, setConfirmingRun] = useState(false);
+  const availability = useQuery({
+    queryKey: agentOpsKeys.implementationAvailability,
+    queryFn: ({ signal }) =>
+      api.get<ImplementationAvailabilityView>('/agent-ops/implementation/availability', { signal }),
+    enabled: canExecute && p.status === 'AUTHORIZED',
+  });
+  const implement = useMutation({
+    mutationFn: () => api.post<AgentRequestDetail>(`/agent-ops/proposals/${p.id}/implement`),
+    onSuccess: (req) => {
+      setConfirmingRun(false);
+      toast.success('Implementação enviada ao sandbox.');
+      void qc.invalidateQueries({ queryKey: agentOpsKeys.all });
+      void navigate(`/admin/agentic/solicitacoes/${req.id}`);
+    },
+  });
+  const runActive = p.latestRun && ['QUEUED', 'RUNNING'].includes(p.latestRun.status);
   const [note, setNote] = useState('');
   const decide = useMutation({
     mutationFn: (status: ImplementationProposalStatus) =>
@@ -437,9 +466,67 @@ function ProposalCard({
         {section('Fora do escopo', p.plan.outOfScope)}
 
         <Alert variant="warning" title="Autorizar a implementação não executa nada">
-          A execução em ambiente isolado ainda não existe (Fase 6). Quando existir, abrirá só um PR
-          para revisão humana; merge e deploy sempre exigirão autorizações próprias.
+          A execução é um passo separado (abaixo), feito por quem não aprovou a recomendação. Ela
+          gera só um branch LOCAL para revisão humana: nada vai para o GitHub, e merge e deploy
+          sempre exigirão autorizações próprias.
         </Alert>
+        {p.latestRun && (
+          <p className="text-sm">
+            Última implementação:{' '}
+            <Link
+              to={`/admin/agentic/solicitacoes/${p.latestRun.requestId}`}
+              className="text-primary underline-offset-4 hover:underline"
+            >
+              {IMPLEMENTATION_RUN_STATUS_LABELS[p.latestRun.status]}
+            </Link>
+            {p.latestRun.branch && (
+              <>
+                {' '}
+                ·{' '}
+                <code className="rounded bg-muted px-1.5 py-0.5 text-xs">{p.latestRun.branch}</code>
+              </>
+            )}
+          </p>
+        )}
+        {canExecute && p.status === 'AUTHORIZED' && (
+          <div className="space-y-1">
+            <Button
+              onClick={() => setConfirmingRun(true)}
+              disabled={!availability.data?.available || !!runActive}
+              title={availability.data?.reason ?? undefined}
+            >
+              <GitBranch aria-hidden /> Implementar num branch local
+            </Button>
+            {availability.data && !availability.data.available && (
+              <p className="text-xs text-muted-foreground">{availability.data.reason}</p>
+            )}
+          </div>
+        )}
+        <Dialog
+          open={confirmingRun}
+          onOpenChange={(o) => {
+            if (!o) {
+              setConfirmingRun(false);
+              implement.reset();
+            }
+          }}
+          title="Implementar esta proposta?"
+          description="O agente (Claude Agent SDK) vai editar uma cópia isolada do repositório, sem shell nem rede; typecheck, lint, testes unitários e formatação rodam num container Docker sem rede. O resultado é um commit num branch LOCAL — nada é enviado ao GitHub, nem mesclado. Tem custo, com os limites de qualquer solicitação."
+          footer={
+            <>
+              <Button variant="outline" onClick={() => setConfirmingRun(false)}>
+                Voltar
+              </Button>
+              <Button onClick={() => implement.mutate()} loading={implement.isPending}>
+                Confirmar
+              </Button>
+            </>
+          }
+        >
+          {implement.isError && (
+            <Alert variant="destructive" title={errorMessage(implement.error)} />
+          )}
+        </Dialog>
         {p.status !== 'PROPOSED' && (
           <p className="text-xs text-muted-foreground">
             {PROPOSAL_STATUS_LABELS[p.status]} por {p.decidedBy?.name ?? '—'} em{' '}
@@ -493,6 +580,97 @@ function ProposalCard({
             )}
           </div>
         )}
+      </CardContent>
+    </Card>
+  );
+}
+
+/** Phase 6: the result of an implementation — a LOCAL branch for human review. */
+function ImplementationCard({ run }: { run: AgentImplementationRunView }) {
+  const ok = run.status === 'SUCCEEDED';
+  return (
+    <Card data-testid="implementation">
+      <CardHeader>
+        <CardTitle className="flex flex-wrap items-center gap-2">
+          Implementação
+          <Badge
+            variant={
+              ok
+                ? 'success'
+                : run.status === 'CHECKS_FAILED'
+                  ? 'warning'
+                  : run.status === 'FAILED'
+                    ? 'destructive'
+                    : 'secondary'
+            }
+          >
+            {IMPLEMENTATION_RUN_STATUS_LABELS[run.status]}
+          </Badge>
+        </CardTitle>
+        <CardDescription>
+          Feita numa cópia isolada; verificações num container sem rede; resultado num branch LOCAL.
+          Nada foi enviado ao GitHub, mesclado ou implantado.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm">
+        {run.branch && run.commitSha && (
+          <div className="space-y-1">
+            <p>
+              Branch <code className="rounded bg-muted px-1.5 py-0.5 text-xs">{run.branch}</code> ·
+              commit{' '}
+              <code className="rounded bg-muted px-1.5 py-0.5 text-xs">
+                {run.commitSha.slice(0, 10)}
+              </code>{' '}
+              · {run.filesChanged} arquivo(s), +{run.insertions} −{run.deletions}
+            </p>
+            <p className="text-xs text-muted-foreground">
+              Para revisar: <code>git log -p {run.branch}</code>. Se aprovar, rode os testes de
+              integração e abra o PR você mesmo.
+            </p>
+          </div>
+        )}
+        {run.errorCode && <p className="text-muted-foreground">Motivo: {run.errorCode}</p>}
+        {run.checks.length > 0 && (
+          <ul className="space-y-1" aria-label="Verificações no sandbox">
+            {run.checks.map((c) => (
+              <li key={c.name}>
+                <span className={c.ok ? 'text-success' : 'text-destructive'}>
+                  {c.ok ? '✓' : '✗'}
+                </span>{' '}
+                {c.name}{' '}
+                <span className="text-xs text-muted-foreground">
+                  ({Math.round(c.durationMs / 1000)}s)
+                </span>
+                {!c.ok && c.outputTail && (
+                  <details>
+                    <summary className="cursor-pointer text-xs text-muted-foreground">
+                      Saída
+                    </summary>
+                    <pre className="max-h-64 overflow-auto rounded bg-muted p-2 text-xs whitespace-pre-wrap">
+                      {c.outputTail}
+                    </pre>
+                  </details>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+        {run.diffStat && (
+          <pre className="overflow-auto rounded bg-muted p-2 text-xs">{run.diffStat}</pre>
+        )}
+        {run.patch && (
+          <details>
+            <summary className="cursor-pointer text-xs text-muted-foreground">
+              Diff completo
+            </summary>
+            <pre className="max-h-[32rem] overflow-auto rounded bg-muted p-2 text-xs">
+              {run.patch}
+            </pre>
+          </details>
+        )}
+        <p className="text-xs text-muted-foreground">
+          Testes de integração (Postgres) e E2E não rodam no sandbox: rode-os antes de abrir o PR.
+        </p>
       </CardContent>
     </Card>
   );
