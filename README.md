@@ -78,19 +78,21 @@ Se a porta 5173 estiver ocupada por outro projeto, rode o web em outra porta e i
 
 ## Comandos
 
-| Comando                             | Descrição                                                               |
-| ----------------------------------- | ----------------------------------------------------------------------- |
-| `pnpm dev`                          | API + web + shared em modo watch                                        |
-| `pnpm lint`                         | ESLint em todo o monorepo                                               |
-| `pnpm format` / `pnpm format:check` | Prettier                                                                |
-| `pnpm typecheck`                    | `tsc --noEmit` em todos os pacotes                                      |
-| `pnpm test`                         | Testes unitários (sem banco)                                            |
-| `pnpm test:integration`             | Testes de integração da API contra `TEST_DATABASE_URL` (requer Docker)  |
-| `pnpm test:e2e`                     | Testes ponta a ponta (Playwright) em ambiente isolado — ver abaixo      |
-| `pnpm build`                        | Build de produção de todos os pacotes                                   |
-| `pnpm db:migrate`                   | Aplica/cria migrations no banco de desenvolvimento                      |
-| `pnpm db:seed`                      | Carrega dados sintéticos (exige banco vazio)                            |
-| `pnpm db:reset`                     | **Apaga** o banco de desenvolvimento, reaplica migrations e roda o seed |
+| Comando                                       | Descrição                                                                   |
+| --------------------------------------------- | --------------------------------------------------------------------------- |
+| `pnpm dev`                                    | API + web + shared em modo watch                                            |
+| `pnpm dev:worker`                             | Worker separado (filas de IA e Agentic Operations, expurgo), sem HTTP       |
+| `pnpm --filter @creditflow/api sandbox:build` | Imagem Docker do sandbox de implementação (refazer quando o lockfile mudar) |
+| `pnpm lint`                                   | ESLint em todo o monorepo                                                   |
+| `pnpm format` / `pnpm format:check`           | Prettier                                                                    |
+| `pnpm typecheck`                              | `tsc --noEmit` em todos os pacotes                                          |
+| `pnpm test`                                   | Testes unitários (sem banco)                                                |
+| `pnpm test:integration`                       | Testes de integração da API contra `TEST_DATABASE_URL` (requer Docker)      |
+| `pnpm test:e2e`                               | Testes ponta a ponta (Playwright) em ambiente isolado — ver abaixo          |
+| `pnpm build`                                  | Build de produção de todos os pacotes                                       |
+| `pnpm db:migrate`                             | Aplica/cria migrations no banco de desenvolvimento                          |
+| `pnpm db:seed`                                | Carrega dados sintéticos (exige banco vazio)                                |
+| `pnpm db:reset`                               | **Apaga** o banco de desenvolvimento, reaplica migrations e roda o seed     |
 
 ### Testes ponta a ponta
 

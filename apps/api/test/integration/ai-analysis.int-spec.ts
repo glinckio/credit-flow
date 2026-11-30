@@ -561,6 +561,27 @@ describe('AI-assisted analysis (integration)', () => {
     });
   });
 
+  it('purges each run once even when several processes purge at the same time', async () => {
+    await inReview();
+    const runId = (await worker.runOnce())!;
+    const old = new Date(Date.now() - 91 * 24 * 60 * 60 * 1000);
+    await t.prisma.aiAnalysisRun.update({ where: { id: runId }, data: { finishedAt: old } });
+
+    const results = await Promise.all([worker.purgeExpired(), worker.purgeExpired()]);
+    expect(results.reduce((a, b) => a + b, 0)).toBe(1);
+    expect(await t.prisma.auditEvent.count({ where: { action: 'ai_analysis.purged' } })).toBe(1);
+  });
+
+  it('releases the lease when the run finishes (renewal: common/background.spec.ts)', async () => {
+    await inReview();
+    const run = await t.prisma.aiAnalysisRun.findFirstOrThrow({ where: { status: 'QUEUED' } });
+    // A queued run never has a lease; after processing the lease is released.
+    expect(run.leaseExpiresAt).toBeNull();
+    await worker.runOnce();
+    const done = await t.prisma.aiAnalysisRun.findUniqueOrThrow({ where: { id: run.id } });
+    expect(done).toMatchObject({ status: 'SUCCEEDED', leaseExpiresAt: null });
+  });
+
   it('keeps extractions write-once at the database level', async () => {
     await inReview();
     await worker.runOnce();

@@ -1,6 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { DOCUMENT_TYPE_LABELS, FIELD_SPECS, extractionJsonSchema } from '@creditflow/shared';
-import { structuredCall } from '../provider/anthropic-structured-call.js';
+import { structuredCall } from '../../../common/ai/structured-call.js';
 import type {
   DocumentExtractor,
   ExtractionRequest,
@@ -61,7 +61,7 @@ function sourceBlock(req: ExtractionRequest): Anthropic.ContentBlockParam {
   throw new Error(`Unsupported MIME type for extraction: ${req.mimeType}`);
 }
 
-export { providerErrorCode } from '../provider/anthropic-structured-call.js';
+export { providerErrorCode } from '../../../common/ai/structured-call.js';
 
 export interface AnthropicExtractorOptions {
   model: string;

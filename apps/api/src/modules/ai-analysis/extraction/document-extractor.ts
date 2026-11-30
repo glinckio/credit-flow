@@ -1,4 +1,5 @@
 import type { DocumentType, ExtractedFieldKey } from '@creditflow/shared';
+import type { StructuredCallResult as ExtractorResult } from '../../../common/ai/structured-call.js';
 
 /**
  * Port for the model-backed document extraction (ADR-0011). Implementations:
@@ -18,37 +19,12 @@ export interface ExtractionRequest {
   requestedFields: readonly ExtractedFieldKey[];
 }
 
-export interface ExtractionUsage {
-  inputTokens: number;
-  outputTokens: number;
-}
-
-export type ProviderErrorCode =
-  /** Call exceeded the configured timeout. */
-  | 'TIMEOUT'
-  /** Provider unreachable, overloaded or returned a server error. */
-  | 'UNAVAILABLE'
-  /** Provider declined to answer (safety refusal). */
-  | 'REFUSED'
-  /** Provider answered, but not with parseable JSON (e.g. truncated output). */
-  | 'INVALID_RESPONSE';
-
-export type ExtractorResult =
-  | {
-      kind: 'ok';
-      /** Untrusted JSON value; validated by `parseExtractionResult`. */
-      output: unknown;
-      model: string;
-      usage: ExtractionUsage;
-      latencyMs: number;
-    }
-  | {
-      kind: 'error';
-      code: ProviderErrorCode;
-      model: string;
-      usage: ExtractionUsage;
-      latencyMs: number;
-    };
+// Provider types live with the shared structured call (src/common/ai).
+export type {
+  CallUsage as ExtractionUsage,
+  ProviderErrorCode,
+  StructuredCallResult as ExtractorResult,
+} from '../../../common/ai/structured-call.js';
 
 export interface DocumentExtractor {
   /** Model identifier recorded with every run. */

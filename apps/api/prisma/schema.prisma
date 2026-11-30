@@ -106,7 +106,8 @@ enum FindingFeedbackVerdict {
   INCORRECT
 }
 
-// Builder (ADR-0012). Mirrors BUILDER_SHARED_ENUMS in @creditflow/shared.
+// Builder (ADR-0012) — LEGACY: the builder was removed (replaced by Agentic
+// Operations, ADR-0013). Tables kept read-only for history until dropped.
 
 enum BuilderRunStatus {
   QUEUED
@@ -174,13 +175,13 @@ model User {
   updatedAt          DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   sessions             Session[]
-  customersCreated     Customer[]                 @relation("CustomerCreatedBy")
-  applicationsCreated  CreditApplication[]        @relation("ApplicationCreatedBy")
-  applicationsAssigned CreditApplication[]        @relation("ApplicationAssignee")
-  documentsUploaded    CreditDocument[]           @relation("DocumentUploadedBy")
-  documentsValidated   CreditDocument[]           @relation("DocumentValidatedBy")
-  issuesCreated        ApplicationIssue[]         @relation("IssueCreatedBy")
-  issuesResolved       ApplicationIssue[]         @relation("IssueResolvedBy")
+  customersCreated     Customer[]                    @relation("CustomerCreatedBy")
+  applicationsCreated  CreditApplication[]           @relation("ApplicationCreatedBy")
+  applicationsAssigned CreditApplication[]           @relation("ApplicationAssignee")
+  documentsUploaded    CreditDocument[]              @relation("DocumentUploadedBy")
+  documentsValidated   CreditDocument[]              @relation("DocumentValidatedBy")
+  issuesCreated        ApplicationIssue[]            @relation("IssueCreatedBy")
+  issuesResolved       ApplicationIssue[]            @relation("IssueResolvedBy")
   reviews              CreditReview[]
   decisions            CreditDecision[]
   statusChanges        ApplicationStatusHistory[]
@@ -189,6 +190,10 @@ model User {
   aiFindingFeedback    AiFindingFeedback[]
   builderRunsRequested BuilderRun[]
   insightsReviewed     BuilderInsight[]
+  agentRequests        AgentRequest[]                @relation("AgentRequestRequestedBy")
+  agentCancels         AgentRequest[]                @relation("AgentRequestCancelledBy")
+  agentFindingsDecided AgentFinding[]
+  proposalsDecided     AgentImplementationProposal[]
 
   @@map("users")
 }
@@ -502,7 +507,7 @@ model AiDocumentExtraction {
   @@map("ai_document_extractions")
 }
 
-// ──────────────────────────── Builder (ADR-0012) ────────────────────────────
+// ──────────────── Builder (ADR-0012) — LEGACY, no code uses it ────────────────
 
 /// One run of the builder agent: reads the source code (read-only) and records insights.
 model BuilderRun {
@@ -553,6 +558,280 @@ model BuilderInsight {
   @@index([runId])
   @@index([status, priority])
   @@map("builder_insights")
+}
+
+// ──────────────────── Agentic Operations (ADR-0013) ────────────────────
+// Enums mirror AGENT_OPS_SHARED_ENUMS in @creditflow/shared.
+
+enum AgentRequestStatus {
+  QUEUED
+  PLANNING
+  RUNNING
+  CONSOLIDATING
+  SUCCEEDED
+  PARTIAL
+  FAILED
+  CANCELLED
+}
+
+enum AgentTaskStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  FAILED
+  SKIPPED
+  CANCELLED
+}
+
+enum AgentFindingSeverity {
+  CRITICAL
+  HIGH
+  MEDIUM
+  LOW
+}
+
+enum AgentFindingCategory {
+  ARCHITECTURE
+  SECURITY
+  PERFORMANCE
+  QUALITY
+  TESTING
+  OPERATIONS
+  DOCUMENTATION
+}
+
+enum RecommendationDecision {
+  PENDING
+  APPROVED
+  REJECTED
+  DEFERRED
+}
+
+enum AgentRequestPurpose {
+  ANALYSIS
+  FOLLOW_UP
+  PROPOSAL
+  IMPLEMENTATION
+}
+
+/// Phase 6: outcome of an implementation run (local branch only; never pushed).
+enum ImplementationRunStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  CHECKS_FAILED
+  NO_CHANGES
+  FAILED
+}
+
+/// Phase 5: a proposal is only text. AUTHORIZED is the "implementation authorized"
+/// step — it never executes anything, opens a PR, merges or deploys.
+enum ImplementationProposalStatus {
+  PROPOSED
+  AUTHORIZED
+  DECLINED
+}
+
+/// An admin's natural-language analysis request, executed by the orchestrator in the worker.
+model AgentRequest {
+  id                  String              @id @default(uuid()) @db.Uuid
+  /// Screened text (no CPF/CNPJ, e-mail or long digit sequences).
+  prompt              String
+  status              AgentRequestStatus  @default(QUEUED)
+  requestedById       String              @map("requested_by_id") @db.Uuid
+  model               String
+  /// Ceilings frozen at creation.
+  maxCostUsd          Decimal             @map("max_cost_usd") @db.Decimal(12, 6)
+  maxTasks            Int                 @map("max_tasks")
+  maxTurnsPerTask     Int                 @map("max_turns_per_task")
+  timeoutMs           Int                 @map("timeout_ms")
+  /// MODEL or DETERMINISTIC (fallback).
+  planSource          String?             @map("plan_source")
+  planSummary         String?             @map("plan_summary")
+  /// Consolidated, prioritized plan (AgentReport in @creditflow/shared).
+  report              Json?
+  inputTokens         Int                 @default(0) @map("input_tokens")
+  outputTokens        Int                 @default(0) @map("output_tokens")
+  costUsd             Decimal             @default(0) @map("cost_usd") @db.Decimal(12, 6)
+  errorCode           String?             @map("error_code")
+  cancelRequestedAt   DateTime?           @map("cancel_requested_at") @db.Timestamptz(3)
+  cancelRequestedById String?             @map("cancel_requested_by_id") @db.Uuid
+  leaseExpiresAt      DateTime?           @map("lease_expires_at") @db.Timestamptz(3)
+  queuedAt            DateTime            @default(now()) @map("queued_at") @db.Timestamptz(3)
+  startedAt           DateTime?           @map("started_at") @db.Timestamptz(3)
+  finishedAt          DateTime?           @map("finished_at") @db.Timestamptz(3)
+  /// "Investigar mais" (Phase 4): the finding this request deepens; null for a regular request.
+  parentFindingId     String?             @map("parent_finding_id") @db.Uuid
+  purpose             AgentRequestPurpose @default(ANALYSIS)
+
+  parentFinding     AgentFinding?                @relation("AgentRequestParentFinding", fields: [parentFindingId], references: [id], onDelete: Restrict)
+  recurrences       AgentFindingRecurrence[]
+  proposal          AgentImplementationProposal?
+  implementation    AgentImplementationRun?
+  requestedBy       User                         @relation("AgentRequestRequestedBy", fields: [requestedById], references: [id], onDelete: Restrict)
+  cancelRequestedBy User?                        @relation("AgentRequestCancelledBy", fields: [cancelRequestedById], references: [id], onDelete: Restrict)
+  tasks             AgentTask[]
+  findings          AgentFinding[]
+
+  @@index([queuedAt])
+  @@index([status])
+  @@index([parentFindingId])
+  @@map("agent_requests")
+}
+
+/// One delegation of the orchestrator to a specialist agent.
+model AgentTask {
+  id           String          @id @default(uuid()) @db.Uuid
+  requestId    String          @map("request_id") @db.Uuid
+  seq          Int
+  agentKey     String          @map("agent_key")
+  agentVersion String          @map("agent_version")
+  objective    String
+  status       AgentTaskStatus @default(PENDING)
+  /// done | max_turns | budget | timeout | cancelled | refusal | max_tokens | error
+  stopReason   String?         @map("stop_reason")
+  errorCode    String?         @map("error_code")
+  summary      String?
+  turns        Int             @default(0)
+  inputTokens  Int             @default(0) @map("input_tokens")
+  outputTokens Int             @default(0) @map("output_tokens")
+  costUsd      Decimal         @default(0) @map("cost_usd") @db.Decimal(12, 6)
+  startedAt    DateTime?       @map("started_at") @db.Timestamptz(3)
+  finishedAt   DateTime?       @map("finished_at") @db.Timestamptz(3)
+
+  request     AgentRequest                  @relation(fields: [requestId], references: [id], onDelete: Restrict)
+  toolCalls   AgentToolCall[]
+  findings    AgentFinding[]
+  recurrences AgentFindingRecurrence[]
+  proposals   AgentImplementationProposal[]
+
+  @@unique([requestId, seq])
+  @@map("agent_tasks")
+}
+
+/// Trace of every tool call (input summarized, output size only — never file contents).
+model AgentToolCall {
+  id          BigInt   @id @default(autoincrement())
+  taskId      String   @map("task_id") @db.Uuid
+  seq         Int
+  tool        String
+  input       Json
+  ok          Boolean
+  outputChars Int      @map("output_chars")
+  durationMs  Int      @map("duration_ms")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  task AgentTask @relation(fields: [taskId], references: [id], onDelete: Restrict)
+
+  @@unique([taskId, seq])
+  @@map("agent_tool_calls")
+}
+
+/// A recommendation recorded by a specialist; humans decide on it.
+model AgentFinding {
+  id             String                 @id @default(uuid()) @db.Uuid
+  requestId      String                 @map("request_id") @db.Uuid
+  taskId         String                 @map("task_id") @db.Uuid
+  /// F1, F2… unique within the request; cited by the consolidated plan.
+  ref            String
+  agentKey       String                 @map("agent_key")
+  title          String                 @db.VarChar(120)
+  category       AgentFindingCategory
+  severity       AgentFindingSeverity
+  area           String                 @db.VarChar(80)
+  description    String
+  evidence       String
+  recommendation String
+  files          String[]
+  decision       RecommendationDecision @default(PENDING)
+  decisionNote   String?                @map("decision_note") @db.VarChar(500)
+  decidedById    String?                @map("decided_by_id") @db.Uuid
+  decidedAt      DateTime?              @map("decided_at") @db.Timestamptz(3)
+  createdAt      DateTime               @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  request     AgentRequest                  @relation(fields: [requestId], references: [id], onDelete: Restrict)
+  task        AgentTask                     @relation(fields: [taskId], references: [id], onDelete: Restrict)
+  decidedBy   User?                         @relation(fields: [decidedById], references: [id], onDelete: Restrict)
+  followUps   AgentRequest[]                @relation("AgentRequestParentFinding")
+  recurrences AgentFindingRecurrence[]
+  proposals   AgentImplementationProposal[]
+
+  @@unique([requestId, ref])
+  @@index([decision, severity])
+  @@map("agent_findings")
+}
+
+/// A later request found an earlier finding again (refused as duplicate): the
+/// problem is still there. Feeds the comparison between executions (Phase 4).
+model AgentFindingRecurrence {
+  id        BigInt   @id @default(autoincrement())
+  requestId String   @map("request_id") @db.Uuid
+  taskId    String   @map("task_id") @db.Uuid
+  findingId String   @map("finding_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  request AgentRequest @relation(fields: [requestId], references: [id], onDelete: Restrict)
+  task    AgentTask    @relation(fields: [taskId], references: [id], onDelete: Restrict)
+  finding AgentFinding @relation(fields: [findingId], references: [id], onDelete: Restrict)
+
+  @@unique([requestId, findingId])
+  @@index([findingId])
+  @@map("agent_finding_recurrences")
+}
+
+/// Implementation proposal for an APPROVED finding (Phase 5): files, steps, tests,
+/// risks and rollback written by the implementation planner. Nothing is executed.
+model AgentImplementationProposal {
+  id           String                       @id @default(uuid()) @db.Uuid
+  requestId    String                       @unique @map("request_id") @db.Uuid
+  taskId       String                       @map("task_id") @db.Uuid
+  findingId    String                       @map("finding_id") @db.Uuid
+  summary      String
+  /// ImplementationPlan in @creditflow/shared (files, steps, tests, risks, rollback, effort).
+  plan         Json
+  status       ImplementationProposalStatus @default(PROPOSED)
+  decisionNote String?                      @map("decision_note") @db.VarChar(500)
+  decidedById  String?                      @map("decided_by_id") @db.Uuid
+  decidedAt    DateTime?                    @map("decided_at") @db.Timestamptz(3)
+  createdAt    DateTime                     @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  request   AgentRequest             @relation(fields: [requestId], references: [id], onDelete: Restrict)
+  task      AgentTask                @relation(fields: [taskId], references: [id], onDelete: Restrict)
+  finding   AgentFinding             @relation(fields: [findingId], references: [id], onDelete: Restrict)
+  decidedBy User?                    @relation(fields: [decidedById], references: [id], onDelete: Restrict)
+  runs      AgentImplementationRun[]
+
+  @@index([findingId])
+  @@index([status])
+  @@map("agent_implementation_proposals")
+}
+
+/// Phase 6: an authorized proposal implemented in an isolated working copy, checked
+/// in a network-less Docker sandbox and committed to a LOCAL branch for human review.
+model AgentImplementationRun {
+  id           String                  @id @default(uuid()) @db.Uuid
+  requestId    String                  @unique @map("request_id") @db.Uuid
+  proposalId   String                  @map("proposal_id") @db.Uuid
+  status       ImplementationRunStatus @default(QUEUED)
+  branch       String?
+  baseCommit   String?                 @map("base_commit")
+  commitSha    String?                 @map("commit_sha")
+  filesChanged Int                     @default(0) @map("files_changed")
+  insertions   Int                     @default(0)
+  deletions    Int                     @default(0)
+  diffStat     String?                 @map("diff_stat")
+  patch        String?
+  /// CheckResult[] of the final verification (run by code, not by the agent).
+  checks       Json?
+  errorCode    String?                 @map("error_code")
+  createdAt    DateTime                @default(now()) @map("created_at") @db.Timestamptz(3)
+  finishedAt   DateTime?               @map("finished_at") @db.Timestamptz(3)
+
+  request  AgentRequest                @relation(fields: [requestId], references: [id], onDelete: Restrict)
+  proposal AgentImplementationProposal @relation(fields: [proposalId], references: [id], onDelete: Restrict)
+
+  @@index([proposalId])
+  @@map("agent_implementation_runs")
 }
 
 // ─────────────────────────────── Audit ───────────────────────────────

@@ -25,6 +25,13 @@ export interface Env {
    * "recorded": replays answers stored in AI_RECORDINGS_DIR (E2E; refused in production).
    */
   AI_PROVIDER: 'disabled' | 'anthropic' | 'recorded';
+  /**
+   * Decision D1 (docs/agentic/IMPLEMENTATION-PLAN.md): customer documents (PII)
+   * only go to the AI provider in production after an explicit, deliberate
+   * statement that a provider contract (e.g. zero data retention) and the data
+   * policy are approved. Without it, AI_PROVIDER=anthropic is refused in production.
+   */
+  AI_PRODUCTION_DATA_APPROVED: boolean;
   /** Directory of `<sha256>.json` recorded answers; required when AI_PROVIDER=recorded. */
   AI_RECORDINGS_DIR: string | null;
   /** Required when AI_PROVIDER=anthropic. Secret: never logged, never audited. */
@@ -39,19 +46,41 @@ export interface Env {
   AI_MAX_COST_USD_PER_RUN: number;
   /** Model recorded with every run; must be in ALLOWED_AI_MODELS. */
   AI_MODEL: AllowedAiModel;
-  /** Worker polling interval; 0 disables the background worker (tests drive it explicitly). */
+  /** Queue polling interval; 0 disables the queue worker (tests drive it explicitly). The retention purge has its own flag. */
   AI_WORKER_POLL_MS: number;
   /** A RUNNING run whose lease expired is marked FAILED (interrupted), never retried. */
   AI_LEASE_MS: number;
   /** Extracted content is purged after this many days. */
   AI_RETENTION_DAYS: number;
+  /**
+   * Hourly retention purge, independent of AI_WORKER_POLL_MS and of the AI
+   * being enabled; idempotent across processes. Default true (false in tests).
+   */
+  AI_RETENTION_PURGE_ENABLED: boolean;
   /** Cost/abuse guard: a run over more documents fails without calling the model. */
   AI_MAX_DOCUMENTS_PER_RUN: number;
-  /** Builder (ADR-0012): repository the agent reads; empty = this repository. */
-  BUILDER_SOURCE_DIR: string | null;
-  /** The builder stops before a request once its estimated cost reaches this. */
-  BUILDER_MAX_COST_USD: number;
-  BUILDER_MAX_TURNS: number;
+  /**
+   * Agentic Operations (ADR-0013). Default: on outside production, off in
+   * production unless explicitly enabled (source code is sent to the provider).
+   * Also requires ANTHROPIC_API_KEY and the source code (AGENT_OPS_SOURCE_DIR).
+   */
+  AGENT_OPS_ENABLED: boolean;
+  /**
+   * Source tree the agents read, absolute or relative to the repository root;
+   * null = this repository. BUILDER_SOURCE_DIR is still accepted (removed builder).
+   */
+  AGENT_OPS_SOURCE_DIR: string | null;
+  /** Ceiling per request (estimated US$); the orchestrator stops before crossing it. */
+  AGENT_OPS_MAX_COST_USD: number;
+  /** Global ceiling per UTC day across all requests; new requests are refused once reached. */
+  AGENT_OPS_DAILY_BUDGET_USD: number;
+  /** Specialist tasks per request (hard ceiling 6). */
+  AGENT_OPS_MAX_TASKS: number;
+  AGENT_OPS_MAX_TURNS_PER_TASK: number;
+  /** Wall-clock limit of a whole request. */
+  AGENT_OPS_TIMEOUT_MS: number;
+  /** Worker polling interval; 0 disables the in-process worker (tests drive it explicitly). */
+  AGENT_OPS_WORKER_POLL_MS: number;
 }
 
 const LOG_LEVELS: Env['LOG_LEVEL'][] = [
@@ -137,6 +166,14 @@ export function validateEnv(raw: Record<string, unknown>): Env {
     if (!recordingsDir) errors.push('AI_RECORDINGS_DIR is required when AI_PROVIDER=recorded');
   }
   const apiKey = String(raw.ANTHROPIC_API_KEY ?? '').trim() || null;
+  const aiDataApproved = parseBool(raw.AI_PRODUCTION_DATA_APPROVED, false);
+  if (aiDataApproved === undefined)
+    errors.push('AI_PRODUCTION_DATA_APPROVED must be true or false');
+  if (nodeEnv === 'production' && aiProvider === 'anthropic' && aiDataApproved !== true) {
+    errors.push(
+      'AI_PROVIDER=anthropic in production sends customer documents to the provider: set AI_PRODUCTION_DATA_APPROVED=true only after the provider contract and data policy are approved (decision D1)',
+    );
+  }
   if (aiProvider === 'anthropic' && !apiKey) {
     // Never echo the value; only its absence.
     errors.push('ANTHROPIC_API_KEY is required when AI_PROVIDER=anthropic');
@@ -164,17 +201,37 @@ export function validateEnv(raw: Record<string, unknown>): Env {
   const aiWorkerPollMs = intIn('AI_WORKER_POLL_MS', nodeEnv === 'test' ? 0 : 2000, 0, 60_000);
   const aiLeaseMs = intIn('AI_LEASE_MS', 300_000, 10_000, 3_600_000);
   const aiRetentionDays = intIn('AI_RETENTION_DAYS', 90, 1, 3650);
+  const aiPurgeEnabled = parseBool(raw.AI_RETENTION_PURGE_ENABLED, nodeEnv !== 'test');
+  if (aiPurgeEnabled === undefined) errors.push('AI_RETENTION_PURGE_ENABLED must be true or false');
   const aiMaxDocuments = intIn('AI_MAX_DOCUMENTS_PER_RUN', 15, 1, 30);
   const aiRequestTimeoutMs = intIn('AI_REQUEST_TIMEOUT_MS', 60_000, 5_000, 600_000);
   const aiMaxPages = intIn('AI_MAX_PAGES_PER_DOCUMENT', 10, 1, 100);
-  const builderSourceDir = String(raw.BUILDER_SOURCE_DIR ?? '').trim() || null;
-  const builderCostRaw = raw.BUILDER_MAX_COST_USD;
-  const builderMaxCost =
-    builderCostRaw === undefined || builderCostRaw === '' ? 0.3 : Number(builderCostRaw);
-  if (!Number.isFinite(builderMaxCost) || builderMaxCost <= 0 || builderMaxCost > 5) {
-    errors.push('BUILDER_MAX_COST_USD must be a number greater than 0 and at most 5');
+  const agentOpsSourceDir =
+    String(raw.AGENT_OPS_SOURCE_DIR ?? raw.BUILDER_SOURCE_DIR ?? '').trim() || null;
+  const agentOpsEnabled = parseBool(raw.AGENT_OPS_ENABLED, nodeEnv !== 'production');
+  if (agentOpsEnabled === undefined) errors.push('AGENT_OPS_ENABLED must be true or false');
+  const usdIn = (name: string, fallback: number, max: number): number => {
+    const r = raw[name];
+    const v = r === undefined || r === '' ? fallback : Number(r);
+    if (!Number.isFinite(v) || v <= 0 || v > max) {
+      errors.push(`${name} must be a number greater than 0 and at most ${max}`);
+    }
+    return v;
+  };
+  const agentOpsMaxCost = usdIn('AGENT_OPS_MAX_COST_USD', 0.5, 5);
+  const agentOpsDailyBudget = usdIn('AGENT_OPS_DAILY_BUDGET_USD', 2, 50);
+  if (agentOpsDailyBudget < agentOpsMaxCost) {
+    errors.push('AGENT_OPS_DAILY_BUDGET_USD must be at least AGENT_OPS_MAX_COST_USD');
   }
-  const builderMaxTurns = intIn('BUILDER_MAX_TURNS', 40, 5, 150);
+  const agentOpsMaxTasks = intIn('AGENT_OPS_MAX_TASKS', 4, 1, 6);
+  const agentOpsMaxTurns = intIn('AGENT_OPS_MAX_TURNS_PER_TASK', 25, 5, 100);
+  const agentOpsTimeoutMs = intIn('AGENT_OPS_TIMEOUT_MS', 900_000, 60_000, 3_600_000);
+  const agentOpsPollMs = intIn(
+    'AGENT_OPS_WORKER_POLL_MS',
+    nodeEnv === 'test' ? 0 : 2000,
+    0,
+    60_000,
+  );
 
   if (errors.length > 0) {
     throw new Error(`Invalid environment configuration:\n - ${errors.join('\n - ')}`);
@@ -191,6 +248,7 @@ export function validateEnv(raw: Record<string, unknown>): Env {
     LOG_LEVEL: logLevel as Env['LOG_LEVEL'],
     STORAGE_DIR: storageDir,
     AI_PROVIDER: aiProvider as Env['AI_PROVIDER'],
+    AI_PRODUCTION_DATA_APPROVED: aiDataApproved as boolean,
     AI_RECORDINGS_DIR: recordingsDir,
     ANTHROPIC_API_KEY: apiKey,
     AI_REQUEST_TIMEOUT_MS: aiRequestTimeoutMs,
@@ -201,9 +259,15 @@ export function validateEnv(raw: Record<string, unknown>): Env {
     AI_WORKER_POLL_MS: aiWorkerPollMs,
     AI_LEASE_MS: aiLeaseMs,
     AI_RETENTION_DAYS: aiRetentionDays,
+    AI_RETENTION_PURGE_ENABLED: aiPurgeEnabled as boolean,
     AI_MAX_DOCUMENTS_PER_RUN: aiMaxDocuments,
-    BUILDER_SOURCE_DIR: builderSourceDir,
-    BUILDER_MAX_COST_USD: builderMaxCost,
-    BUILDER_MAX_TURNS: builderMaxTurns,
+    AGENT_OPS_ENABLED: agentOpsEnabled as boolean,
+    AGENT_OPS_SOURCE_DIR: agentOpsSourceDir,
+    AGENT_OPS_MAX_COST_USD: agentOpsMaxCost,
+    AGENT_OPS_DAILY_BUDGET_USD: agentOpsDailyBudget,
+    AGENT_OPS_MAX_TASKS: agentOpsMaxTasks,
+    AGENT_OPS_MAX_TURNS_PER_TASK: agentOpsMaxTurns,
+    AGENT_OPS_TIMEOUT_MS: agentOpsTimeoutMs,
+    AGENT_OPS_WORKER_POLL_MS: agentOpsPollMs,
   };
 }

@@ -1,7 +1,7 @@
 import { Permission } from '@creditflow/shared';
 import {
   Bot,
-  Lightbulb,
+  Network,
   FileText,
   LayoutDashboard,
   type LucideIcon,
@@ -49,10 +49,10 @@ export const NAV_ITEMS: readonly NavItem[] = [
     permission: Permission.AI_ANALYSIS_METRICS,
   },
   {
-    to: '/admin/insights',
-    label: 'Insights do Builder',
-    icon: Lightbulb,
-    permission: Permission.BUILDER_MANAGE,
+    to: '/admin/agentic',
+    label: 'Agentic Operations',
+    icon: Network,
+    permission: Permission.AGENT_OPS_READ,
   },
 ];
 

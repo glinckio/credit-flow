@@ -72,6 +72,8 @@ const ERROR_STATUS: Record<ProviderErrorCode, DocumentExtractionStatus> = {
   UNAVAILABLE: DocumentExtractionStatus.PROVIDER_ERROR,
   REFUSED: DocumentExtractionStatus.REFUSED,
   INVALID_RESPONSE: DocumentExtractionStatus.SCHEMA_INVALID,
+  // Never produced by this pipeline (it passes no AbortSignal); mapped for completeness.
+  ABORTED: DocumentExtractionStatus.PROVIDER_ERROR,
 };
 
 export function assessExtraction(input: AssessInput): DocumentAssessment {

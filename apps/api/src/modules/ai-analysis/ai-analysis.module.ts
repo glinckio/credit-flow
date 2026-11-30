@@ -102,6 +102,7 @@ function narrativeFactory(
     },
     { provide: DOCUMENT_TEXT_READER, useFactory: () => new PdfJsTextReader() },
   ],
-  exports: [AiAnalysisWorker],
+  // AiMetricsService: aggregates only, read by Agentic Operations (ADR-0013, Phase 3).
+  exports: [AiAnalysisWorker, AiMetricsService],
 })
 export class AiAnalysisModule {}

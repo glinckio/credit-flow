@@ -8,6 +8,7 @@
   },
   "scripts": {
     "dev": "pnpm --filter @creditflow/shared build && pnpm --parallel --filter @creditflow/shared --filter @creditflow/api --filter @creditflow/web dev",
+    "dev:worker": "pnpm --filter @creditflow/api dev:worker",
     "build": "pnpm -r build",
     "lint": "eslint .",
     "format": "prettier --write .",

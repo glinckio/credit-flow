@@ -7,6 +7,8 @@
     "build": "nest build",
     "dev": "nest start --watch",
     "start": "node dist/main.js",
+    "start:worker": "node dist/worker.js",
+    "dev:worker": "nest start --watch --entryFile worker",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:integration": "vitest run --config ./vitest.integration.config.ts",
@@ -19,10 +21,11 @@
     "eval:dataset": "tsx evals/cli/generate-dataset.ts",
     "eval:ai": "pnpm --filter @creditflow/shared build && tsx evals/cli/run-eval.ts",
     "eval:narrative": "pnpm --filter @creditflow/shared build && tsx evals/cli/run-narrative-eval.ts",
-    "agents:test": "pnpm --filter @creditflow/shared build && pnpm build && tsx agents/run-agents.ts",
-    "builder:run": "pnpm --filter @creditflow/shared build && tsx agents/run-builder.ts"
+    "sandbox:build": "tsx agents/build-sandbox.ts",
+    "agents:test": "pnpm --filter @creditflow/shared build && pnpm build && tsx agents/run-agents.ts"
   },
   "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.332",
     "@anthropic-ai/sdk": "^1.14.0",
     "@creditflow/shared": "workspace:*",
     "@nestjs/common": "^12.0.0",
@@ -43,7 +46,8 @@
     "pino": "^10.4.0",
     "pino-http": "^11.0.0",
     "reflect-metadata": "^0.2.2",
-    "rxjs": "^7.8.2"
+    "rxjs": "^7.8.2",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@faker-js/faker": "^10.6.0",

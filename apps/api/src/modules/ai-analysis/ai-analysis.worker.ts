@@ -8,6 +8,7 @@ import {
   type OnModuleDestroy,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { SHUTDOWN_GRACE_MS, settlesWithin, startLeaseHeartbeat } from '../../common/background.js';
 import {
   AiAnalysisRunStatus,
   AiRunErrorCode,
@@ -62,7 +63,8 @@ export class AiAnalysisWorker implements OnApplicationBootstrap, OnModuleDestroy
   private timer: NodeJS.Timeout | null = null;
   private current: Promise<unknown> = Promise.resolve();
   private stopped = false;
-  private lastPurgeAt = 0;
+  private purgeTimer: NodeJS.Timeout | null = null;
+  private purging: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -77,14 +79,28 @@ export class AiAnalysisWorker implements OnApplicationBootstrap, OnModuleDestroy
 
   onApplicationBootstrap(): void {
     const pollMs = this.config.get('AI_WORKER_POLL_MS', { infer: true });
-    // Runs even with AI disabled: the retention purge is an obligation regardless.
     if (pollMs > 0) this.schedule(pollMs);
+    // Independent of the queue polling and of the AI being enabled: the retention
+    // purge is an obligation regardless (idempotent, so every process may run it).
+    if (this.config.get('AI_RETENTION_PURGE_ENABLED', { infer: true })) this.schedulePurge(0);
   }
 
   async onModuleDestroy(): Promise<void> {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
-    await this.current.catch(() => undefined);
+    if (this.purgeTimer) clearTimeout(this.purgeTimer);
+    // Bounded: a long run is not waited for forever; its lease expires (INTERRUPTED).
+    if (!(await settlesWithin(Promise.all([this.current, this.purging]), SHUTDOWN_GRACE_MS)))
+      this.logger.warn('AI analysis still running at shutdown; its lease will expire');
+  }
+
+  private schedulePurge(delayMs: number): void {
+    if (this.stopped) return;
+    this.purgeTimer = setTimeout(() => {
+      this.purging = this.purgeExpired()
+        .catch((err: unknown) => this.logger.error({ err }, 'AI retention purge failed'))
+        .finally(() => this.schedulePurge(PURGE_EVERY_MS));
+    }, delayMs);
   }
 
   private schedule(pollMs: number): void {
@@ -97,10 +113,6 @@ export class AiAnalysisWorker implements OnApplicationBootstrap, OnModuleDestroy
   }
 
   private async tick(): Promise<void> {
-    if (Date.now() - this.lastPurgeAt >= PURGE_EVERY_MS) {
-      this.lastPurgeAt = Date.now();
-      await this.purgeExpired();
-    }
     while (!this.stopped && (await this.runOnce())) {
       /* drain the queue */
     }
@@ -131,11 +143,24 @@ export class AiAnalysisWorker implements OnApplicationBootstrap, OnModuleDestroy
       RETURNING "id"`;
     const runId = claimed[0]?.id;
     if (!runId) return null;
+    // Renewed while the run is alive: a long run (many documents) is never taken
+    // for interrupted by another instance; only a dead worker's lease expires.
+    const stopHeartbeat = startLeaseHeartbeat({
+      intervalMs: Math.floor(leaseMs / 3),
+      renew: () =>
+        this.prisma.aiAnalysisRun.updateMany({
+          where: { id: runId, status: AiAnalysisRunStatus.RUNNING },
+          data: { leaseExpiresAt: new Date(Date.now() + leaseMs) },
+        }),
+      onError: (err) => this.logger.warn({ err, runId }, 'AI analysis heartbeat failed'),
+    });
     try {
       await this.process(runId, this.extractor);
     } catch (err) {
       this.logger.error({ err, runId }, 'AI analysis failed unexpectedly');
       await this.finish(runId, AiAnalysisRunStatus.FAILED, AiRunErrorCode.INTERNAL_ERROR);
+    } finally {
+      stopHeartbeat();
     }
     return runId;
   }
@@ -422,15 +447,20 @@ export class AiAnalysisWorker implements OnApplicationBootstrap, OnModuleDestroy
       select: { id: true, applicationId: true },
       take: 500,
     });
+    let purged = 0;
     for (const run of expired) {
       await this.prisma.$transaction(async (tx) => {
+        // Claimed first and only if still unpurged: idempotent when several
+        // processes purge at the same time (one audit event per run).
+        const claim = await tx.aiAnalysisRun.updateMany({
+          where: { id: run.id, purgedAt: null },
+          data: { purgedAt: now, reportSnapshot: Prisma.DbNull },
+        });
+        if (claim.count === 0) return;
+        purged++;
         const { count } = await tx.aiDocumentExtraction.deleteMany({ where: { runId: run.id } });
         // Feedback comments may quote document content.
         const feedback = await tx.aiFindingFeedback.deleteMany({ where: { runId: run.id } });
-        await tx.aiAnalysisRun.update({
-          where: { id: run.id },
-          data: { purgedAt: now, reportSnapshot: Prisma.DbNull },
-        });
         await this.audit.record(tx, {
           actorId: null,
           action: 'ai_analysis.purged',
@@ -445,7 +475,7 @@ export class AiAnalysisWorker implements OnApplicationBootstrap, OnModuleDestroy
         });
       });
     }
-    if (expired.length) this.logger.log({ runs: expired.length }, 'AI analyses purged');
-    return expired.length;
+    if (purged) this.logger.log({ runs: purged }, 'AI analyses purged');
+    return purged;
   }
 }

@@ -15,6 +15,7 @@ describe('validateEnv', () => {
       LOG_LEVEL: 'info',
       STORAGE_DIR: 'var/storage',
       AI_PROVIDER: 'disabled',
+      AI_PRODUCTION_DATA_APPROVED: false,
       AI_RECORDINGS_DIR: null,
       ANTHROPIC_API_KEY: null,
       AI_REQUEST_TIMEOUT_MS: 60_000,
@@ -25,11 +26,50 @@ describe('validateEnv', () => {
       AI_WORKER_POLL_MS: 2000,
       AI_LEASE_MS: 300_000,
       AI_RETENTION_DAYS: 90,
+      AI_RETENTION_PURGE_ENABLED: true,
       AI_MAX_DOCUMENTS_PER_RUN: 15,
-      BUILDER_SOURCE_DIR: null,
-      BUILDER_MAX_COST_USD: 0.3,
-      BUILDER_MAX_TURNS: 40,
+      AGENT_OPS_ENABLED: true,
+      AGENT_OPS_SOURCE_DIR: null,
+      AGENT_OPS_MAX_COST_USD: 0.5,
+      AGENT_OPS_DAILY_BUDGET_USD: 2,
+      AGENT_OPS_MAX_TASKS: 4,
+      AGENT_OPS_MAX_TURNS_PER_TASK: 25,
+      AGENT_OPS_TIMEOUT_MS: 900_000,
+      AGENT_OPS_WORKER_POLL_MS: 2000,
     });
+  });
+
+  it('keeps Agentic Operations off in production unless enabled, and bounds its limits', () => {
+    expect(validateEnv({ DATABASE_URL: DB, NODE_ENV: 'production' }).AGENT_OPS_ENABLED).toBe(false);
+    expect(
+      validateEnv({ DATABASE_URL: DB, NODE_ENV: 'production', AGENT_OPS_ENABLED: 'true' })
+        .AGENT_OPS_ENABLED,
+    ).toBe(true);
+    expect(validateEnv({ DATABASE_URL: DB, NODE_ENV: 'test' }).AGENT_OPS_WORKER_POLL_MS).toBe(0);
+    // The removed builder's variable is still honoured as an alias.
+    expect(validateEnv({ DATABASE_URL: DB, BUILDER_SOURCE_DIR: '../x' }).AGENT_OPS_SOURCE_DIR).toBe(
+      '../x',
+    );
+    expect(
+      validateEnv({ DATABASE_URL: DB, AGENT_OPS_SOURCE_DIR: 'a', BUILDER_SOURCE_DIR: 'b' })
+        .AGENT_OPS_SOURCE_DIR,
+    ).toBe('a');
+    expect(() => validateEnv({ DATABASE_URL: DB, AGENT_OPS_MAX_COST_USD: '6' })).toThrow(
+      /AGENT_OPS_MAX_COST_USD/,
+    );
+    expect(() => validateEnv({ DATABASE_URL: DB, AGENT_OPS_MAX_TASKS: '7' })).toThrow(
+      /AGENT_OPS_MAX_TASKS/,
+    );
+    expect(() =>
+      validateEnv({
+        DATABASE_URL: DB,
+        AGENT_OPS_MAX_COST_USD: '1',
+        AGENT_OPS_DAILY_BUDGET_USD: '0.5',
+      }),
+    ).toThrow(/AGENT_OPS_DAILY_BUDGET_USD must be at least/);
+    expect(() => validateEnv({ DATABASE_URL: DB, AGENT_OPS_ENABLED: 'maybe' })).toThrow(
+      /AGENT_OPS_ENABLED/,
+    );
   });
 
   it('requires the API key for the anthropic provider and only allows listed models', () => {
@@ -68,6 +108,40 @@ describe('validateEnv', () => {
     expect(validateEnv({ DATABASE_URL: DB, NODE_ENV: 'test' }).AI_WORKER_POLL_MS).toBe(0);
     expect(() => validateEnv({ DATABASE_URL: DB, AI_RETENTION_DAYS: '0' })).toThrow(
       /AI_RETENTION_DAYS/,
+    );
+  });
+
+  it('keeps the retention purge on outside tests, independent of the worker polling', () => {
+    expect(
+      validateEnv({ DATABASE_URL: DB, AI_WORKER_POLL_MS: '0' }).AI_RETENTION_PURGE_ENABLED,
+    ).toBe(true);
+    expect(validateEnv({ DATABASE_URL: DB, NODE_ENV: 'test' }).AI_RETENTION_PURGE_ENABLED).toBe(
+      false,
+    );
+    expect(() => validateEnv({ DATABASE_URL: DB, AI_RETENTION_PURGE_ENABLED: 'x' })).toThrow(
+      /AI_RETENTION_PURGE_ENABLED/,
+    );
+  });
+
+  it('refuses sending customer documents to the provider in production without explicit approval (D1)', () => {
+    const prod = {
+      DATABASE_URL: DB,
+      NODE_ENV: 'production',
+      AI_PROVIDER: 'anthropic',
+      ANTHROPIC_API_KEY: 'k',
+    };
+    expect(() => validateEnv(prod)).toThrow(/AI_PRODUCTION_DATA_APPROVED=true/);
+    expect(validateEnv({ ...prod, AI_PRODUCTION_DATA_APPROVED: 'true' }).AI_PROVIDER).toBe(
+      'anthropic',
+    );
+    // Disabled AI and non-production environments are unaffected.
+    expect(validateEnv({ DATABASE_URL: DB, NODE_ENV: 'production' }).AI_PROVIDER).toBe('disabled');
+    expect(
+      validateEnv({ DATABASE_URL: DB, AI_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'k' })
+        .AI_PRODUCTION_DATA_APPROVED,
+    ).toBe(false);
+    expect(() => validateEnv({ ...prod, AI_PRODUCTION_DATA_APPROVED: 'talvez' })).toThrow(
+      /AI_PRODUCTION_DATA_APPROVED must/,
     );
   });
 

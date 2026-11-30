@@ -41,7 +41,7 @@ describe('route guards and navigation', () => {
         'Usuários',
         'Auditoria',
         'Métricas da IA',
-        'Insights do Builder',
+        'Agentic Operations',
       ],
     ],
     ['ANALYST', ['Dashboard', 'Clientes', 'Solicitações']],
@@ -55,6 +55,14 @@ describe('route guards and navigation', () => {
   it('shows 403 when a user opens an area outside their permissions', async () => {
     renderApp('/admin/usuarios', { user: makeUser('OPERATOR') });
     expect(await screen.findByRole('heading', { name: 'Acesso negado' })).toBeInTheDocument();
+  });
+
+  it('sends the old builder insights address to Agentic Operations', async () => {
+    renderApp('/admin/insights', {
+      user: makeUser('ADMIN'),
+      fetch: () => jsonResponse({ type: '/problems/x', title: 'x', status: 503 }, 503),
+    });
+    expect(await screen.findByRole('heading', { name: 'Agentic Operations' })).toBeInTheDocument();
   });
 
   it('shows 404 for unknown routes', async () => {

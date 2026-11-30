@@ -29,8 +29,23 @@ export const Permission = {
   AI_ANALYSIS_REQUEST: 'ai_analysis.request',
   /** Aggregated cost and quality of the AI analyses (no extracted content). Admin only. */
   AI_ANALYSIS_METRICS: 'ai_analysis.metrics',
-  /** Run the builder agent and review its improvement insights. Admin only. */
-  BUILDER_MANAGE: 'builder.manage',
+  /** Agentic Operations (ADR-0013): view agents, requests, traces and findings. Admin only. */
+  AGENT_OPS_READ: 'agent_ops.read',
+  /** Ask the orchestrator for an analysis (paid model calls) and cancel it. Admin only. */
+  AGENT_OPS_REQUEST: 'agent_ops.request',
+  /** Approve, reject or defer agent recommendations (never authorizes implementation). Admin only. */
+  AGENT_OPS_REVIEW: 'agent_ops.review',
+  /**
+   * Authorize the IMPLEMENTATION of an approved recommendation (Phase 5), a step
+   * separate from approving it. Executes nothing; never authorizes merge or deploy.
+   */
+  AGENT_OPS_AUTHORIZE_IMPLEMENTATION: 'agent_ops.authorize_implementation',
+  /**
+   * Start the implementation of an AUTHORIZED proposal (Phase 6): an agent edits an
+   * isolated copy, checks run in a network-less sandbox, the result is a LOCAL branch.
+   * Never pushes, merges or deploys.
+   */
+  AGENT_OPS_EXECUTE_IMPLEMENTATION: 'agent_ops.execute_implementation',
 } as const;
 export type Permission = (typeof Permission)[keyof typeof Permission];
 
@@ -56,7 +71,11 @@ export const ROLE_PERMISSIONS: Readonly<Record<Role, readonly Permission[]>> = {
     P.DOCUMENT_UPLOAD,
     P.AI_ANALYSIS_READ,
     P.AI_ANALYSIS_METRICS,
-    P.BUILDER_MANAGE,
+    P.AGENT_OPS_READ,
+    P.AGENT_OPS_REQUEST,
+    P.AGENT_OPS_REVIEW,
+    P.AGENT_OPS_AUTHORIZE_IMPLEMENTATION,
+    P.AGENT_OPS_EXECUTE_IMPLEMENTATION,
   ],
   [Role.ANALYST]: [
     P.DASHBOARD_READ,
