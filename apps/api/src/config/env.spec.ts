@@ -15,6 +15,7 @@ describe('validateEnv', () => {
       LOG_LEVEL: 'info',
       STORAGE_DIR: 'var/storage',
       AI_PROVIDER: 'disabled',
+      AI_PRODUCTION_DATA_APPROVED: false,
       AI_RECORDINGS_DIR: null,
       ANTHROPIC_API_KEY: null,
       AI_REQUEST_TIMEOUT_MS: 60_000,
@@ -119,6 +120,28 @@ describe('validateEnv', () => {
     );
     expect(() => validateEnv({ DATABASE_URL: DB, AI_RETENTION_PURGE_ENABLED: 'x' })).toThrow(
       /AI_RETENTION_PURGE_ENABLED/,
+    );
+  });
+
+  it('refuses sending customer documents to the provider in production without explicit approval (D1)', () => {
+    const prod = {
+      DATABASE_URL: DB,
+      NODE_ENV: 'production',
+      AI_PROVIDER: 'anthropic',
+      ANTHROPIC_API_KEY: 'k',
+    };
+    expect(() => validateEnv(prod)).toThrow(/AI_PRODUCTION_DATA_APPROVED=true/);
+    expect(validateEnv({ ...prod, AI_PRODUCTION_DATA_APPROVED: 'true' }).AI_PROVIDER).toBe(
+      'anthropic',
+    );
+    // Disabled AI and non-production environments are unaffected.
+    expect(validateEnv({ DATABASE_URL: DB, NODE_ENV: 'production' }).AI_PROVIDER).toBe('disabled');
+    expect(
+      validateEnv({ DATABASE_URL: DB, AI_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'k' })
+        .AI_PRODUCTION_DATA_APPROVED,
+    ).toBe(false);
+    expect(() => validateEnv({ ...prod, AI_PRODUCTION_DATA_APPROVED: 'talvez' })).toThrow(
+      /AI_PRODUCTION_DATA_APPROVED must/,
     );
   });
 

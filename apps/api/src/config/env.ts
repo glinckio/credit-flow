@@ -25,6 +25,13 @@ export interface Env {
    * "recorded": replays answers stored in AI_RECORDINGS_DIR (E2E; refused in production).
    */
   AI_PROVIDER: 'disabled' | 'anthropic' | 'recorded';
+  /**
+   * Decision D1 (docs/agentic/IMPLEMENTATION-PLAN.md): customer documents (PII)
+   * only go to the AI provider in production after an explicit, deliberate
+   * statement that a provider contract (e.g. zero data retention) and the data
+   * policy are approved. Without it, AI_PROVIDER=anthropic is refused in production.
+   */
+  AI_PRODUCTION_DATA_APPROVED: boolean;
   /** Directory of `<sha256>.json` recorded answers; required when AI_PROVIDER=recorded. */
   AI_RECORDINGS_DIR: string | null;
   /** Required when AI_PROVIDER=anthropic. Secret: never logged, never audited. */
@@ -159,6 +166,14 @@ export function validateEnv(raw: Record<string, unknown>): Env {
     if (!recordingsDir) errors.push('AI_RECORDINGS_DIR is required when AI_PROVIDER=recorded');
   }
   const apiKey = String(raw.ANTHROPIC_API_KEY ?? '').trim() || null;
+  const aiDataApproved = parseBool(raw.AI_PRODUCTION_DATA_APPROVED, false);
+  if (aiDataApproved === undefined)
+    errors.push('AI_PRODUCTION_DATA_APPROVED must be true or false');
+  if (nodeEnv === 'production' && aiProvider === 'anthropic' && aiDataApproved !== true) {
+    errors.push(
+      'AI_PROVIDER=anthropic in production sends customer documents to the provider: set AI_PRODUCTION_DATA_APPROVED=true only after the provider contract and data policy are approved (decision D1)',
+    );
+  }
   if (aiProvider === 'anthropic' && !apiKey) {
     // Never echo the value; only its absence.
     errors.push('ANTHROPIC_API_KEY is required when AI_PROVIDER=anthropic');
@@ -233,6 +248,7 @@ export function validateEnv(raw: Record<string, unknown>): Env {
     LOG_LEVEL: logLevel as Env['LOG_LEVEL'],
     STORAGE_DIR: storageDir,
     AI_PROVIDER: aiProvider as Env['AI_PROVIDER'],
+    AI_PRODUCTION_DATA_APPROVED: aiDataApproved as boolean,
     AI_RECORDINGS_DIR: recordingsDir,
     ANTHROPIC_API_KEY: apiKey,
     AI_REQUEST_TIMEOUT_MS: aiRequestTimeoutMs,
